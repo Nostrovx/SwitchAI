@@ -4,11 +4,8 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.KeyguardManager
 import android.content.ComponentName
-import android.content.Intent
 import android.media.AudioManager
-import android.media.ToneGenerator
 import android.media.session.MediaController
-import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
@@ -18,7 +15,6 @@ import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
-import android.view.KeyEvent
 import java.util.Locale
 
 /** Only consumes ChatGPT's active Voice notification; no notification contents are stored. */
@@ -32,13 +28,12 @@ class VoiceControlService : NotificationListenerService() {
     }
     private val handler = Handler(Looper.getMainLooper())
     private var voice: StatusBarNotification? = null
-    private var session: MediaSession? = null
+    private val hfpMonitor = VoiceHfpMonitor(this)
     private var pendingMedia: MediaController? = null
     private var pendingAt = 0L
     private var restoreMedia: MediaController? = null
     private var resumeHeld = false
     private var restoreGeneration = 0
-    private var lastMuteAt = -1000L
     private var lastActionSignature = ""
     private var endRequestedAt = -10000L
 
@@ -62,8 +57,8 @@ class VoiceControlService : NotificationListenerService() {
         voice = null
         endRequestedAt = -10000L
         lastActionSignature = ""
-        releaseSession()
-        Log.i(TAG, "Voice ended; media-key capture released")
+        hfpMonitor.stop()
+        Log.i(TAG, "Voice ended; HFP monitor released")
         if (!resumeHeld) scheduleResume()
     }
 
@@ -74,14 +69,14 @@ class VoiceControlService : NotificationListenerService() {
         restoreMedia = null
         resumeHeld = false
         restoreGeneration++
-        releaseSession()
+        hfpMonitor.stop()
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
-        releaseSession()
+        hfpMonitor.stop()
         super.onDestroy()
     }
 
@@ -100,7 +95,17 @@ class VoiceControlService : NotificationListenerService() {
             restoreMedia = pendingMedia?.takeIf { SystemClock.elapsedRealtime() - pendingAt <= 30000L }
             pendingMedia = null
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
-            startSession()
+            val voiceKey = n.key
+            hfpMonitor.start {
+                if (voice?.key != voiceKey) return@start
+                // Do not interfere with ordinary cellular calls.
+                if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) {
+                    Log.i(TAG, "HFP hang-up ignored: telephone call active")
+                    return@start
+                }
+                Log.i(TAG, "HFP hang-up received; requesting ChatGPT Hang Up")
+                endVoice()
+            }
         }
     }
 
@@ -197,63 +202,4 @@ class VoiceControlService : NotificationListenerService() {
         return sendAction(end)
     }
 
-    private fun toggleMute() {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastMuteAt < 400L || !hasVoice()) return
-        val actions = voice?.notification?.actions.orEmpty()
-        val mute = actions.singleOrNull {
-            val t = actionText(it)
-            t.contains("mute") || semantic(it) == Notification.Action.SEMANTIC_ACTION_MUTE ||
-                semantic(it) == Notification.Action.SEMANTIC_ACTION_UNMUTE
-        } ?: run { Log.w(TAG, "No unambiguous mute action; not guessing"); return }
-        lastMuteAt = now
-        if (sendAction(mute)) {
-            val unmute = actionText(mute).contains("unmute") ||
-                semantic(mute) == Notification.Action.SEMANTIC_ACTION_UNMUTE
-            // A short cue confirms dispatch, not a guaranteed remote microphone state.
-            runCatching {
-                val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 35)
-                tone.startTone(if (unmute) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_BEEP2, 100)
-                handler.postDelayed({ tone.release() }, 200L)
-            }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun startSession() {
-        if (session != null) return
-        runCatching {
-            val capture = MediaSession(this, "VoiceFixMute")
-            capture.setCallback(object : MediaSession.Callback() {
-                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    val key = if (Build.VERSION.SDK_INT >= 33)
-                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                    else mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-                    if (key == null) return false
-                    if (key.keyCode !in setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                            KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
-                            KeyEvent.KEYCODE_HEADSETHOOK)) return false
-                    if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) {
-                        Log.i(TAG, "Voice media key ${key.keyCode}")
-                        toggleMute()
-                    }
-                    return true
-                }
-                override fun onPlay() { toggleMute() }
-                override fun onPause() { toggleMute() }
-            }, handler)
-            // Best-effort media-button routing: no audio focus or fake playback audio.
-            capture.setPlaybackState(PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)
-                .setState(PlaybackState.STATE_PLAYING, 0L, 1f).build())
-            session = capture
-            capture.isActive = true
-            Log.i(TAG, "Temporary media session active")
-        }.onFailure { Log.w(TAG, "Could not activate media-key capture", it); releaseSession() }
-    }
-
-    private fun releaseSession() {
-        session?.let { runCatching { it.isActive = false; it.release() } }
-        session = null
-    }
 }
