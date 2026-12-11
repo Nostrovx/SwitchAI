@@ -96,6 +96,7 @@ class AssistantService : AssistantActivity() {
             // Preserve v2's HFP acknowledgement, even if keyguard dismissal fails.
             resetHeadsetVoiceBeforeLaunch()
             if (!needsWake || awaitUsableDisplay(keyguard, power)) {
+                controls?.checkBeforeVoiceLaunch()
                 Log.i(LOCK_TAG, "Launching assistant")
                 Assistant.open(this@AssistantService)
             } else {

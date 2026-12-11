@@ -8,6 +8,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import androidx.preference.ListPreference
 import androidx.preference.Preference
+import androidx.appcompat.app.AlertDialog
+import com.wstxda.switchai.service.ChatGptHealthPrefs
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.transition.MaterialSharedAxis
 import com.wstxda.switchai.R
@@ -54,6 +56,7 @@ class MainPreferencesFragment : BasePreferenceFragment() {
 
     override fun onResume() {
         super.onResume()
+        findPreference<Preference>("voicefix_health")?.summary = ChatGptHealthPrefs.summary(requireContext())
         viewLifecycleOwner.lifecycleScope.launch {
             val isDone = digitalAssistantPreference.checkDigitalAssistSetupStatus()
             settingsViewModel.setAssistSetupDone(isDone)
@@ -64,6 +67,27 @@ class MainPreferencesFragment : BasePreferenceFragment() {
     override fun setupViews() {
         assistantResourcesManager = AssistantResourcesManager(requireContext())
         setupInitialVisibility()
+        val screen = preferenceScreen
+        if (screen != null && findPreference<Preference>("voicefix_health") == null) {
+            val entry = Preference(requireContext()).apply {
+                key = "voicefix_health"
+                title = "ChatGPT automatic restart"
+                isPersistent = false
+                summary = ChatGptHealthPrefs.summary(requireContext())
+                setOnPreferenceClickListener {
+                    val c = requireContext()
+                    val enabled = ChatGptHealthPrefs.enabled(c)
+                    AlertDialog.Builder(c).setTitle("ChatGPT automatic restart")
+                        .setMessage(ChatGptHealthPrefs.summary(c) + "\n\nChecks every 5 minutes and before earbud launch. Recycles only cached ChatGPT processes at 80% of the estimated Java heap limit; 30-minute cooldown.")
+                        .setPositiveButton(if (enabled) "Disable" else "Enable") { _, _ ->
+                            ChatGptHealthPrefs.setEnabled(c, !enabled)
+                            summary = ChatGptHealthPrefs.summary(c)
+                        }.setNegativeButton("Close", null).show()
+                    true
+                }
+            }
+            screen.addPreference(entry)
+        }
     }
 
     override fun setupListeners() {

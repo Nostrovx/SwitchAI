@@ -16,6 +16,11 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /** Only consumes ChatGPT's active Voice notification; no notification contents are stored. */
 class VoiceControlService : NotificationListenerService() {
@@ -30,6 +35,12 @@ class VoiceControlService : NotificationListenerService() {
     private var voice: StatusBarNotification? = null
     private val hfpMonitor = VoiceHfpMonitor(this)
     private val volumeMonitor = VoiceVolumeMonitor(this)
+    private val health = ChatGptHealthMonitor(this)
+    private var healthScope: CoroutineScope? = null
+    private var launchGraceUntil = 0L
+    private var lastPlaying: MediaController? = null
+    private var lastPlayingAt = 0L
+    private var lastPauseAt = -10000L
     private var lastMuteAt = -10000L
     private var pendingMedia: MediaController? = null
     private var pendingAt = 0L
@@ -42,12 +53,74 @@ class VoiceControlService : NotificationListenerService() {
     private fun isVoice(n: StatusBarNotification): Boolean =
         n.packageName == CHATGPT && n.notification.channelId == CHANNEL
 
+    private fun noVoiceForHealth(): Boolean = connected === this && !hasVoice() && runCatching {
+        activeNotifications.none(::isVoice) && getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_NORMAL
+    }.getOrDefault(false)
+
+    private val healthTick = object : Runnable {
+        override fun run() {
+            if (connected !== this@VoiceControlService) return
+            healthScope?.launch {
+                runCatching { health.check { noVoiceForHealth() && SystemClock.elapsedRealtime() >= launchGraceUntil } }
+                    .onFailure { Log.w(TAG, "Health check failed", it) }
+            }
+            handler.postDelayed(this, 300000L)
+        }
+    }
+
+    suspend fun checkBeforeVoiceLaunch() {
+        try { health.check { noVoiceForHealth() } }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { Log.w(TAG, "Pre-launch health check unavailable", e) }
+    }
+
+    private val mediaTick = object : Runnable {
+        override fun run() {
+            if (connected !== this@VoiceControlService) return
+            runCatching {
+                if (hasVoice()) pauseVoiceMedia()
+                else {
+                    val playing = players().firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                    if (playing != null) { lastPlaying = playing; lastPlayingAt = SystemClock.elapsedRealtime() }
+                }
+            }.onFailure { Log.w(TAG, "Media tracking failed", it) }
+            handler.postDelayed(this, if (hasVoice()) 500L else 1000L)
+        }
+    }
+
+    private fun pauseVoiceMedia() {
+        if (!hasVoice()) return
+        val target = restoreMedia ?: return
+        val match = players().firstOrNull { it.sessionToken == target.sessionToken } ?: return
+        val state = match.playbackState ?: return
+        if (state.state != PlaybackState.STATE_PLAYING || state.actions and (PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE) == 0L) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPauseAt < 700L) return
+        lastPauseAt = now
+        runCatching { match.transportControls.pause() }
+            .onSuccess { Log.i(TAG, "Keeping media paused during Voice: ${match.packageName}") }
+            .onFailure { Log.w(TAG, "Media pause failed", it) }
+    }
+
+    private fun stopHealthAndMedia() {
+        handler.removeCallbacks(healthTick)
+        handler.removeCallbacks(mediaTick)
+        healthScope?.cancel(); healthScope = null
+        runCatching { health.stop() }
+        lastPlaying = null
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         connected = this
         Log.i(TAG, "Notification listener connected")
         runCatching { activeNotifications.firstOrNull(::isVoice) }
             .getOrNull()?.let(::acceptVoice)
+        stopHealthAndMedia()
+        healthScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        runCatching { health.ensureBound() }
+        handler.postDelayed(healthTick, 5000L)
+        handler.post(mediaTick)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
@@ -61,6 +134,8 @@ class VoiceControlService : NotificationListenerService() {
         lastActionSignature = ""
         volumeMonitor.stop()
         hfpMonitor.stop()
+        lastPlaying = null
+        launchGraceUntil = SystemClock.elapsedRealtime() + 10000L
         Log.i(TAG, "Voice ended; HFP monitor released")
         if (!resumeHeld) scheduleResume()
     }
@@ -72,6 +147,7 @@ class VoiceControlService : NotificationListenerService() {
         restoreMedia = null
         resumeHeld = false
         restoreGeneration++
+        stopHealthAndMedia()
         volumeMonitor.stop()
         hfpMonitor.stop()
         super.onListenerDisconnected()
@@ -80,6 +156,7 @@ class VoiceControlService : NotificationListenerService() {
     override fun onDestroy() {
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
+        stopHealthAndMedia()
         volumeMonitor.stop()
         hfpMonitor.stop()
         super.onDestroy()
@@ -97,8 +174,21 @@ class VoiceControlService : NotificationListenerService() {
         }
         if (fresh) {
             restoreGeneration++
-            restoreMedia = pendingMedia?.takeIf { SystemClock.elapsedRealtime() - pendingAt <= 30000L }
+            val now = SystemClock.elapsedRealtime()
+            val current = players()
+            val previouslyPlaying = lastPlaying?.takeIf { now - lastPlayingAt <= 2500L }
+            val communication = getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_COMMUNICATION
+            // Manual launch: use an actively playing session or a just-paused
+            // session observed while entering communication mode, never a stale player.
+            restoreMedia = pendingMedia?.takeIf { now - pendingAt <= 30000L }
+                ?: current.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                ?: previouslyPlaying?.takeIf { old -> communication && current.any {
+                    it.sessionToken == old.sessionToken && it.playbackState?.state == PlaybackState.STATE_PAUSED
+                } }
             pendingMedia = null
+            lastPlaying = null
+            lastPauseAt = -10000L
+            runCatching { pauseVoiceMedia() }
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
             val voiceKey = n.key
             lastMuteAt = -10000L
@@ -145,6 +235,7 @@ class VoiceControlService : NotificationListenerService() {
         restoreGeneration++
         restoreMedia = null
         pendingAt = SystemClock.elapsedRealtime()
+        launchGraceUntil = pendingAt + 30000L
         pendingMedia = players().firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
         Log.i(TAG, "Before Voice: playing=${pendingMedia?.packageName ?: "none"}")
     }
