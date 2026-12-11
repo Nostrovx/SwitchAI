@@ -1,6 +1,11 @@
 package com.wstxda.switchai.activity
 
 import android.os.Bundle
+import android.widget.Toast
+import com.wstxda.switchai.service.VoiceNotificationRecovery
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import android.content.ComponentName
 import android.content.Intent
 import android.app.NotificationManager
@@ -35,16 +40,64 @@ class MainActivity : BaseActivity() {
     }
 
     private var healthDialog: AlertDialog? = null
+    private var recoveryJob: Job? = null
+    private var automaticAttempted = false
+
+    fun configureNotificationRecovery() {
+        val enabled = VoiceNotificationRecovery.enabled(this)
+        AlertDialog.Builder(this).setTitle("Notification access recovery")
+            .setMessage("Restore VoiceFix's notification access using your authorized Shizuku service. Access allows VoiceFix to observe notifications and operate the native Voice controls. Automatic recovery applies only after an app update; disabling it leaves notification access unchanged.")
+            .setPositiveButton(if (enabled) "Disable auto recovery" else "Enable auto recovery") { _, _ ->
+                VoiceNotificationRecovery.setEnabled(this, !enabled)
+                if (!enabled) recoverNotificationAccess()
+            }.setNeutralButton("Restore once") { _, _ -> recoverNotificationAccess() }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun recoverNotificationAccess() {
+        if (recoveryJob?.isActive == true) return
+        val component = ComponentName(this, VoiceControlService::class.java)
+        binding.root.removeCallbacks(healthCheck)
+        recoveryJob = lifecycleScope.launch {
+            val commandOk = listenerGranted(component) || VoiceNotificationRecovery.restore(this@MainActivity)
+            if (commandOk) {
+                // The shell exit status is not proof of access or a connected binder.
+                repeat(15) {
+                    if (listenerGranted(component)) {
+                        VoiceNotificationRecovery.noteGranted(this@MainActivity)
+                        if (VoiceControlService.connected != null) {
+                            Toast.makeText(this@MainActivity, "VoiceFix controls connected", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        if (it == 0 || it == 5) runCatching { NotificationListenerService.requestRebind(component) }
+                    }
+                    delay(400L)
+                }
+            }
+            if (!isFinishing && !isDestroyed && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                Toast.makeText(this@MainActivity, "VoiceFix notification recovery incomplete", Toast.LENGTH_LONG).show()
+                binding.root.postDelayed(healthCheck, 300L)
+            }
+        }
+    }
     private val healthCheck = Runnable { showVoiceHealth() }
 
     override fun onResume() {
         super.onResume()
         val component = ComponentName(this, VoiceControlService::class.java)
-        if (listenerGranted(component) && VoiceControlService.connected == null) {
-            runCatching { NotificationListenerService.requestRebind(component) }
+        val granted = listenerGranted(component)
+        if (granted) {
+            VoiceNotificationRecovery.noteGranted(this)
+            if (VoiceControlService.connected == null) runCatching { NotificationListenerService.requestRebind(component) }
+        }
+        if (!granted && !automaticAttempted && VoiceNotificationRecovery.shouldRecover(this) &&
+            VoiceNotificationRecovery.available(this)) {
+            automaticAttempted = true
+            recoverNotificationAccess()
+            return
         }
         binding.root.removeCallbacks(healthCheck)
-        binding.root.postDelayed(healthCheck, 1500L)
+        if (recoveryJob?.isActive != true) binding.root.postDelayed(healthCheck, 2500L)
     }
 
     override fun onPause() {
@@ -60,7 +113,7 @@ class MainActivity : BaseActivity() {
 
     private fun showVoiceHealth() {
         if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-            healthDialog?.isShowing == true) return
+            healthDialog?.isShowing == true || recoveryJob?.isActive == true) return
         val component = ComponentName(this, VoiceControlService::class.java)
         val granted = listenerGranted(component)
         val bound = VoiceControlService.connected != null
@@ -69,18 +122,22 @@ class MainActivity : BaseActivity() {
         if (granted && bound && shizuku == ShizukuState.READY) return
         val msg = when {
             !granted -> "Enable VoiceFix notification access to control ChatGPT Voice and resume media."
-            !bound -> "Notification access is enabled, but Android has not connected VoiceFix. Toggle its notification access off and on."
+            !bound -> "Notification access is enabled, but Android has not connected VoiceFix. Retry the connection without disabling access."
             else -> "Shizuku must be running and authorized for earbud hang-up and HFP controls."
         }
         val settings = !granted || !bound
-        healthDialog = AlertDialog.Builder(this)
-            .setTitle("VoiceFix controls")
-            .setMessage(msg)
+        val dialog = AlertDialog.Builder(this).setTitle("VoiceFix controls").setMessage(msg)
             .setNegativeButton("Later", null)
-            .setPositiveButton(if (settings) "Notification access" else "Shizuku setup") { _, _ ->
-                if (settings) startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                else startActivity(Intent(this, ShizukuSetupActivity::class.java)
+        if (settings) {
+            dialog.setNeutralButton("Android settings") { _, _ ->
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }.setPositiveButton("Recovery options") { _, _ -> configureNotificationRecovery() }
+        } else {
+            dialog.setPositiveButton("Shizuku setup") { _, _ ->
+                startActivity(Intent(this, ShizukuSetupActivity::class.java)
                     .putExtra(Constants.EXTRA_SHIZUKU_SETUP_ONLY, true))
-            }.show()
+            }
+        }
+        healthDialog = dialog.show()
     }
 }

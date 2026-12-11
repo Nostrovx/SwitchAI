@@ -191,6 +191,10 @@ class VoiceControlService : NotificationListenerService() {
             runCatching { pauseVoiceMedia() }
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
             val voiceKey = n.key
+            // Capture the route once it has settled; no audio or codec settings are changed.
+            for (delayMs in listOf(1500L, 4000L)) handler.postDelayed({
+                if (connected === this && voice?.key == voiceKey) runCatching { VoiceAudioInfo.capture(this) }
+            }, delayMs)
             lastMuteAt = -10000L
             // Mute is optional; a failure must never prevent the HFP hang-up monitor.
             runCatching {

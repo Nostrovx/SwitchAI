@@ -2,6 +2,11 @@ package com.wstxda.switchai.fragment.preferences
 
 import android.os.Build
 import android.os.Bundle
+import android.content.Intent
+import android.provider.Settings
+import com.wstxda.switchai.activity.MainActivity
+import com.wstxda.switchai.service.VoiceAudioInfo
+import com.wstxda.switchai.service.VoiceNotificationRecovery
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.lifecycleScope
@@ -57,6 +62,8 @@ class MainPreferencesFragment : BasePreferenceFragment() {
     override fun onResume() {
         super.onResume()
         findPreference<Preference>("voicefix_health")?.summary = ChatGptHealthPrefs.summary(requireContext())
+        findPreference<Preference>("voicefix_recovery")?.summary = if (VoiceNotificationRecovery.enabled(requireContext())) "Automatic recovery after updates enabled" else "Restore once or enable automatic recovery"
+        findPreference<Preference>("voicefix_audio_test")?.summary = VoiceAudioInfo.summary(requireContext())
         viewLifecycleOwner.lifecycleScope.launch {
             val isDone = digitalAssistantPreference.checkDigitalAssistSetupStatus()
             settingsViewModel.setAssistSetupDone(isDone)
@@ -87,6 +94,35 @@ class MainPreferencesFragment : BasePreferenceFragment() {
                 }
             }
             screen.addPreference(entry)
+        }
+        if (screen != null && findPreference<Preference>("voicefix_recovery") == null) {
+            screen.addPreference(Preference(requireContext()).apply {
+                key = "voicefix_recovery"
+                title = "Notification access recovery"
+                isPersistent = false
+                summary = if (VoiceNotificationRecovery.enabled(requireContext())) "Automatic recovery after updates enabled" else "Restore once or enable automatic recovery"
+                setOnPreferenceClickListener {
+                    (activity as? MainActivity)?.configureNotificationRecovery()
+                    true
+                }
+            })
+        }
+        if (screen != null && findPreference<Preference>("voicefix_audio_test") == null) {
+            screen.addPreference(Preference(requireContext()).apply {
+                key = "voicefix_audio_test"
+                title = "Voice audio route / quality test"
+                isPersistent = false
+                summary = VoiceAudioInfo.summary(requireContext())
+                setOnPreferenceClickListener {
+                    val c = requireContext()
+                    AlertDialog.Builder(c).setTitle("Experimental audio test")
+                        .setMessage("Last observed communication output:\n${VoiceAudioInfo.summary(c)}\n\nFor the Q62, turn off Phone calls in Bluetooth device settings, keep Media audio enabled, then start ChatGPT Voice manually. Check the sound and microphone. This may route Voice to the phone speaker instead; the earbud launch, mute and hang-up gestures may be unavailable. Restore Phone calls to return to normal. VoiceFix does not force audio routing. Advertised rates are not negotiated codec rates.")
+                        .setPositiveButton("Bluetooth settings") { _, _ ->
+                            runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                        }.setNegativeButton("Close", null).show()
+                    true
+                }
+            })
         }
     }
 
