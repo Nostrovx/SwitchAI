@@ -133,6 +133,7 @@ class VoiceControlService : NotificationListenerService() {
         endRequestedAt = -10000L
         lastActionSignature = ""
         volumeMonitor.stop()
+        VoiceRouteExperiment.stop(this)
         hfpMonitor.stop()
         lastPlaying = null
         launchGraceUntil = SystemClock.elapsedRealtime() + 10000L
@@ -149,6 +150,7 @@ class VoiceControlService : NotificationListenerService() {
         restoreGeneration++
         stopHealthAndMedia()
         volumeMonitor.stop()
+        VoiceRouteExperiment.stop(this)
         hfpMonitor.stop()
         super.onListenerDisconnected()
     }
@@ -158,6 +160,7 @@ class VoiceControlService : NotificationListenerService() {
         handler.removeCallbacksAndMessages(null)
         stopHealthAndMedia()
         volumeMonitor.stop()
+        VoiceRouteExperiment.stop(this)
         hfpMonitor.stop()
         super.onDestroy()
     }
@@ -191,7 +194,14 @@ class VoiceControlService : NotificationListenerService() {
             runCatching { pauseVoiceMedia() }
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
             val voiceKey = n.key
-            // Capture the route once it has settled; no audio or codec settings are changed.
+            // Optional, bounded route request after Voice has settled. No global routing changes.
+            handler.postDelayed({
+                if (connected === this && voice?.key == voiceKey) VoiceRouteExperiment.attempt(this)
+            }, 2200L)
+            handler.postDelayed({
+                if (connected === this && voice?.key == voiceKey) VoiceRouteExperiment.verify(this)
+            }, 4000L)
+            // Capture the route after it has settled.
             for (delayMs in listOf(1500L, 4000L)) handler.postDelayed({
                 if (connected === this && voice?.key == voiceKey) runCatching { VoiceAudioInfo.capture(this) }
             }, delayMs)

@@ -34,7 +34,7 @@
         android:enableOnBackInvokedCallback="true"
         android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="VoiceFix 2.4.3"
+        android:label="VoiceFix 2.4.4"
         android:supportsRtl="true"
         android:theme="@style/AppTheme"
         tools:targetApi="tiramisu">

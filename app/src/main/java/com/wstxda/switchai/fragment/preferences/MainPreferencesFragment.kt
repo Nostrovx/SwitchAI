@@ -6,6 +6,8 @@ import android.content.Intent
 import android.provider.Settings
 import com.wstxda.switchai.activity.MainActivity
 import com.wstxda.switchai.service.VoiceAudioInfo
+import com.wstxda.switchai.service.VoiceRouteExperiment
+import kotlinx.coroutines.delay
 import com.wstxda.switchai.service.VoiceNotificationRecovery
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.activityViewModels
@@ -59,10 +61,23 @@ class MainPreferencesFragment : BasePreferenceFragment() {
         reenterTransition = MaterialSharedAxis(MaterialSharedAxis.X, false)
     }
 
+    private var voiceFixRefresh: kotlinx.coroutines.Job? = null
+    override fun onPause() {
+        voiceFixRefresh?.cancel(); voiceFixRefresh = null
+        super.onPause()
+    }
     override fun onResume() {
         super.onResume()
+        voiceFixRefresh?.cancel()
+        voiceFixRefresh = viewLifecycleOwner.lifecycleScope.launch {
+            while (true) {
+                findPreference<Preference>("voicefix_recovery")?.summary = VoiceNotificationRecovery.summary(requireContext())
+                findPreference<Preference>("voicefix_audio_test")?.summary = VoiceAudioInfo.summary(requireContext()) + "\n" + VoiceRouteExperiment.result(requireContext())
+                delay(1500L)
+            }
+        }
         findPreference<Preference>("voicefix_health")?.summary = ChatGptHealthPrefs.summary(requireContext())
-        findPreference<Preference>("voicefix_recovery")?.summary = if (VoiceNotificationRecovery.enabled(requireContext())) "Automatic recovery after updates enabled" else "Restore once or enable automatic recovery"
+        findPreference<Preference>("voicefix_recovery")?.summary = VoiceNotificationRecovery.summary(requireContext())
         findPreference<Preference>("voicefix_audio_test")?.summary = VoiceAudioInfo.summary(requireContext())
         viewLifecycleOwner.lifecycleScope.launch {
             val isDone = digitalAssistantPreference.checkDigitalAssistSetupStatus()
@@ -100,7 +115,7 @@ class MainPreferencesFragment : BasePreferenceFragment() {
                 key = "voicefix_recovery"
                 title = "Notification access recovery"
                 isPersistent = false
-                summary = if (VoiceNotificationRecovery.enabled(requireContext())) "Automatic recovery after updates enabled" else "Restore once or enable automatic recovery"
+                summary = VoiceNotificationRecovery.summary(requireContext())
                 setOnPreferenceClickListener {
                     (activity as? MainActivity)?.configureNotificationRecovery()
                     true
@@ -115,10 +130,12 @@ class MainPreferencesFragment : BasePreferenceFragment() {
                 summary = VoiceAudioInfo.summary(requireContext())
                 setOnPreferenceClickListener {
                     val c = requireContext()
-                    AlertDialog.Builder(c).setTitle("Experimental audio test")
-                        .setMessage("Last observed communication output:\n${VoiceAudioInfo.summary(c)}\n\nFor the Q62, turn off Phone calls in Bluetooth device settings, keep Media audio enabled, then start ChatGPT Voice manually. Check the sound and microphone. This may route Voice to the phone speaker instead; the earbud launch, mute and hang-up gestures may be unavailable. Restore Phone calls to return to normal. VoiceFix does not force audio routing. Advertised rates are not negotiated codec rates.")
-                        .setPositiveButton("Bluetooth settings") { _, _ ->
-                            runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                    val enabled = VoiceRouteExperiment.enabled(c)
+                    AlertDialog.Builder(c).setTitle("Experimental audio routing")
+                        .setMessage(VoiceAudioInfo.summary(c) + "\n\n" + VoiceRouteExperiment.result(c) + "\n\nKeep Phone calls and Media audio enabled. When enabled, the next Voice session tests whether Android exposes A2DP as a communication route. It requests that route only if eligible, verifies selection, and releases its request if rejected or when Voice ends. ChatGPT may retain control; AAC, phone microphone and gestures are not guaranteed. Normal HFP is the default.")
+                        .setPositiveButton(if (enabled) "Disable experiment" else "Enable experiment") { _, _ ->
+                            VoiceRouteExperiment.setEnabled(c, !enabled)
+                            if (enabled) VoiceRouteExperiment.stop(c)
                         }.setNegativeButton("Close", null).show()
                     true
                 }
