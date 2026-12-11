@@ -29,6 +29,8 @@ class VoiceControlService : NotificationListenerService() {
     private val handler = Handler(Looper.getMainLooper())
     private var voice: StatusBarNotification? = null
     private val hfpMonitor = VoiceHfpMonitor(this)
+    private val volumeMonitor = VoiceVolumeMonitor(this)
+    private var lastMuteAt = -10000L
     private var pendingMedia: MediaController? = null
     private var pendingAt = 0L
     private var restoreMedia: MediaController? = null
@@ -57,6 +59,7 @@ class VoiceControlService : NotificationListenerService() {
         voice = null
         endRequestedAt = -10000L
         lastActionSignature = ""
+        volumeMonitor.stop()
         hfpMonitor.stop()
         Log.i(TAG, "Voice ended; HFP monitor released")
         if (!resumeHeld) scheduleResume()
@@ -69,6 +72,7 @@ class VoiceControlService : NotificationListenerService() {
         restoreMedia = null
         resumeHeld = false
         restoreGeneration++
+        volumeMonitor.stop()
         hfpMonitor.stop()
         super.onListenerDisconnected()
     }
@@ -76,6 +80,7 @@ class VoiceControlService : NotificationListenerService() {
     override fun onDestroy() {
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
+        volumeMonitor.stop()
         hfpMonitor.stop()
         super.onDestroy()
     }
@@ -96,7 +101,12 @@ class VoiceControlService : NotificationListenerService() {
             pendingMedia = null
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
             val voiceKey = n.key
-            hfpMonitor.start {
+            lastMuteAt = -10000L
+            volumeMonitor.start(
+                allowed = { voice?.key == voiceKey && SystemClock.elapsedRealtime() - endRequestedAt >= 1800L },
+                toggle = { toggleMute() }
+            )
+            hfpMonitor.start(onSpeakerVolume = { volumeMonitor.speakerEvent() }) {
                 if (voice?.key != voiceKey) return@start
                 // Do not interfere with ordinary cellular calls.
                 if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) {
@@ -184,6 +194,17 @@ class VoiceControlService : NotificationListenerService() {
         Log.i(TAG, "Sent Voice action: ${action.title}")
         true
     }.getOrElse { Log.w(TAG, "Voice action failed", it); false }
+
+    private fun toggleMute(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (!hasVoice() || now - lastMuteAt < 850L || now - endRequestedAt < 1800L) return false
+        val mute = voice?.notification?.actions.orEmpty().singleOrNull {
+            actionText(it) in setOf("mute", "unmute", "mute microphone", "unmute microphone", "mute mic", "unmute mic")
+        } ?: run { Log.w(TAG, "No unambiguous native mute action"); return false }
+        if (!sendAction(mute)) return false
+        lastMuteAt = now
+        return true
+    }
 
     fun endVoice(): Boolean {
         val now = SystemClock.elapsedRealtime()

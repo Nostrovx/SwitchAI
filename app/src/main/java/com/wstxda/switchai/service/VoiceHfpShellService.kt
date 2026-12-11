@@ -39,17 +39,28 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
                 }
                 callback.onReady(true)
                 var lastEvent = 0L
+                var lastSpeaker = 0L
                 running.inputStream.bufferedReader().use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
                         // Canonical bt_btif_hf only, not the duplicate oplus_btif_hf entry.
-                        if (!line.contains("HF Upstream event:BTA_AG_AT_CHUP_EVT(")) continue
+                        val hangUp = line.contains("HF Upstream event:BTA_AG_AT_CHUP_EVT(")
+                        val speaker = line.contains("HF Upstream event:BTA_AG_SPK_EVT(") ||
+                            line.contains("HF Upstream event:BTA_AG_AT_VGS_EVT(")
+                        if (!hangUp && !speaker) continue
                         val stamp = line.trimStart().substringBefore(' ').toDoubleOrNull() ?: continue
                         val eventMs = (stamp * 1000).toLong()
                         val age = System.currentTimeMillis() - eventMs
-                        if (eventMs < startedAt || age !in 0L..3000L || eventMs - lastEvent < 1000L) continue
-                        lastEvent = eventMs
-                        callback.onHangUp(eventMs)
+                        if (eventMs < startedAt || age !in 0L..3000L) continue
+                        if (hangUp) {
+                            if (eventMs - lastEvent < 1000L) continue
+                            lastEvent = eventMs
+                            callback.onHangUp(eventMs)
+                        } else {
+                            if (eventMs - lastSpeaker < 250L) continue
+                            lastSpeaker = eventMs
+                            callback.onSpeakerVolume(eventMs)
+                        }
                     }
                 }
             } catch (_: Exception) {

@@ -17,7 +17,7 @@ internal class VoiceHfpMonitor(private val context: Context) {
     private var serviceArgs: Shizuku.UserServiceArgs? = null
     private var generation = 0L
 
-    fun start(onHangUp: () -> Unit) {
+    fun start(onSpeakerVolume: () -> Unit, onHangUp: () -> Unit) {
         stop()
         val ready = runCatching {
             Shizuku.pingBinder() && !Shizuku.isPreV11() &&
@@ -30,7 +30,7 @@ internal class VoiceHfpMonitor(private val context: Context) {
         val token = ++generation
         val startedAt = System.currentTimeMillis()
         val args = Shizuku.UserServiceArgs(ComponentName(context, VoiceHfpShellService::class.java))
-            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v23").version(1)
+            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(2)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
                 if (generation != token || binding !== this) return
@@ -48,6 +48,14 @@ internal class VoiceHfpMonitor(private val context: Context) {
                             val age = System.currentTimeMillis() - eventTimeMs
                             if (eventTimeMs < startedAt || age !in 0L..3000L) return@post
                             onHangUp()
+                        }
+                    }
+                    override fun onSpeakerVolume(eventTimeMs: Long) {
+                        handler.post {
+                            if (generation != token || binding == null) return@post
+                            val age = System.currentTimeMillis() - eventTimeMs
+                            if (eventTimeMs < startedAt || age !in 0L..3000L) return@post
+                            onSpeakerVolume()
                         }
                     }
                     override fun onStopped() {
