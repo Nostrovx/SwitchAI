@@ -102,11 +102,20 @@ class VoiceControlService : NotificationListenerService() {
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
             val voiceKey = n.key
             lastMuteAt = -10000L
-            volumeMonitor.start(
-                allowed = { voice?.key == voiceKey && SystemClock.elapsedRealtime() - endRequestedAt >= 1800L },
-                toggle = { toggleMute() }
-            )
-            hfpMonitor.start(onSpeakerVolume = { volumeMonitor.speakerEvent() }) {
+            // Mute is optional; a failure must never prevent the HFP hang-up monitor.
+            runCatching {
+                volumeMonitor.start(
+                    allowed = { voice?.key == voiceKey && SystemClock.elapsedRealtime() - endRequestedAt >= 1800L },
+                    toggle = { toggleMute() }
+                )
+            }.onFailure {
+                Log.w(TAG, "Mute monitor start failed; keeping hang-up available", it)
+                volumeMonitor.stop()
+            }
+            hfpMonitor.start(onSpeakerVolume = {
+                runCatching { volumeMonitor.speakerEvent() }
+                    .onFailure { Log.w(TAG, "Mute gesture failed", it) }
+            }) {
                 if (voice?.key != voiceKey) return@start
                 // Do not interfere with ordinary cellular calls.
                 if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) {

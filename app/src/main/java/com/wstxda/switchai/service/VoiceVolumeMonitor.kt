@@ -11,8 +11,10 @@ import android.os.SystemClock
 import android.util.Log
 
 /** Session-scoped volume-to-mute adapter; never changes the global microphone state. */
-internal class VoiceVolumeMonitor(context: Context) {
-    private val audio = context.getSystemService(AudioManager::class.java)
+internal class VoiceVolumeMonitor(private val context: Context) {
+    // Service constructors run before Android attaches the base Context.
+    // Acquire AudioManager only when a real Voice notification starts this monitor.
+    private var audio: AudioManager? = null
     private val handler = Handler(Looper.getMainLooper())
     private var allowed: (() -> Boolean)? = null
     private var toggle: (() -> Boolean)? = null
@@ -34,6 +36,13 @@ internal class VoiceVolumeMonitor(context: Context) {
 
     fun start(allowed: () -> Boolean, toggle: () -> Boolean) {
         stop()
+        audio = runCatching { context.getSystemService(AudioManager::class.java) }
+            .onFailure { Log.w(TAG, "Mute monitor unavailable: AudioManager lookup failed", it) }
+            .getOrNull()
+        if (audio == null) {
+            Log.w(TAG, "Mute monitor unavailable; hang-up and media resume remain enabled")
+            return
+        }
         this.allowed = allowed
         this.toggle = toggle
         handler.post(poll)
@@ -43,6 +52,7 @@ internal class VoiceVolumeMonitor(context: Context) {
         handler.removeCallbacks(poll)
         allowed = null
         toggle = null
+        audio = null
         resetRoute()
     }
 
