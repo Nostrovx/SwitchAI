@@ -13,7 +13,7 @@ android {
         applicationId = "com.wstxda.switchai"
         minSdk = 26
         targetSdk = 37
-        versionCode = 420
+        versionCode = 421
         versionName = "4.2.0"
     }
 
@@ -21,7 +21,7 @@ android {
         debug {
             // Install alongside the unmodified SwitchAI, preserving its settings.
             applicationIdSuffix = ".voicefix2"
-            versionNameSuffix = "-voicefix-v2"
+            versionNameSuffix = "-voicefix-v2.1"
         }
         release {
             optimization {

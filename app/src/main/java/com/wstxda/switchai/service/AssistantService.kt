@@ -2,6 +2,7 @@ package com.wstxda.switchai.service
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
@@ -10,7 +11,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
+import android.view.WindowManager
+import androidx.lifecycle.Lifecycle
 import com.wstxda.switchai.activity.AssistantActivity
 import com.wstxda.switchai.utils.Assistant
 import kotlinx.coroutines.delay
@@ -29,6 +33,7 @@ import kotlin.coroutines.resume
 class AssistantService : AssistantActivity() {
     private companion object {
         const val TAG = "SwitchAIHFP"
+        const val LOCK_TAG = "SwitchAIKeyguard"
     }
 
     override fun onCreateInternal() {
@@ -37,10 +42,89 @@ class AssistantService : AssistantActivity() {
             return
         }
 
-        openAndFinish {
-            resetHeadsetVoiceBeforeLaunch()
-            Assistant.open(this@AssistantService)
+        // A trusted device can still have a visible keyguard and a sleeping display.
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        val power = getSystemService(PowerManager::class.java)
+        val needsWake = keyguard?.isKeyguardLocked == true || power?.isInteractive == false
+        Log.i(LOCK_TAG, "Voice command: keyguard=${keyguard?.isKeyguardLocked}, " +
+            "deviceLocked=${keyguard?.isDeviceLocked}, interactive=${power?.isInteractive}")
+        if (needsWake) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            }
         }
+
+        openAndFinish {
+            // Preserve v2's HFP acknowledgement, even if keyguard dismissal fails.
+            resetHeadsetVoiceBeforeLaunch()
+            if (!needsWake || awaitUsableDisplay(keyguard, power)) {
+                Log.i(LOCK_TAG, "Launching assistant")
+                Assistant.open(this@AssistantService)
+            } else {
+                Log.i(LOCK_TAG, "Launch cancelled: display/keyguard not ready")
+            }
+        }
+    }
+
+    private suspend fun awaitUsableDisplay(keyguard: KeyguardManager?, power: PowerManager?): Boolean {
+        if (keyguard == null || power == null) {
+            Log.w(LOCK_TAG, "Required Android system service unavailable")
+            return false
+        }
+        // onCreate precedes onResume; the dismissal API requires a visible activity.
+        val visible = withTimeoutOrNull(4000L) {
+            while (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                !power.isInteractive) delay(50L)
+            true
+        } == true
+        if (!visible) {
+            Log.w(LOCK_TAG, "Timed out waiting for resumed activity/display")
+            return false
+        }
+        // Never bypass authentication or automatically submit credentials.
+        if (keyguard.isDeviceLocked) {
+            Log.i(LOCK_TAG, "Device genuinely locked; authentication required")
+            return false
+        }
+        if (!keyguard.isKeyguardLocked) return true
+
+        val dismissed = withTimeoutOrNull(5000L) {
+            suspendCancellableCoroutine<Boolean> { continuation ->
+                val callback = object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        Log.i(LOCK_TAG, "Keyguard dismissal succeeded")
+                        if (continuation.isActive) continuation.resume(true)
+                    }
+                    override fun onDismissCancelled() {
+                        Log.i(LOCK_TAG, "Keyguard dismissal cancelled")
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                    override fun onDismissError() {
+                        Log.w(LOCK_TAG, "Keyguard dismissal refused")
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                }
+                try {
+                    keyguard.requestDismissKeyguard(this@AssistantService, callback)
+                } catch (e: Exception) {
+                    Log.w(LOCK_TAG, "Keyguard dismissal failed", e)
+                    if (continuation.isActive) continuation.resume(false)
+                }
+            }
+        } == true
+        if (!dismissed) return false
+
+        // Ensure the keyguard transition has completed before launching another app.
+        return withTimeoutOrNull(2000L) {
+            while (keyguard.isKeyguardLocked || keyguard.isDeviceLocked ||
+                !power.isInteractive) delay(50L)
+            true
+        } == true
     }
 
     @SuppressLint("MissingPermission") // Explicit runtime check below, before all Bluetooth calls.
