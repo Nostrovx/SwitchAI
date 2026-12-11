@@ -13,15 +13,29 @@ android {
         applicationId = "com.wstxda.switchai"
         minSdk = 26
         targetSdk = 37
-        versionCode = 421
+        versionCode = 422
         versionName = "4.2.0"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            val persistentKey = System.getenv("VOICEFIX_KEYSTORE_PATH")
+            if (!persistentKey.isNullOrBlank()) {
+                val password = requireNotNull(System.getenv("VOICEFIX_KEYSTORE_PASSWORD"))
+                storeFile = file(persistentKey)
+                storeType = "PKCS12"
+                storePassword = password
+                keyAlias = "voicefix"
+                keyPassword = password
+            }
+        }
     }
 
     buildTypes {
         debug {
             // Install alongside the unmodified SwitchAI, preserving its settings.
             applicationIdSuffix = ".voicefix2"
-            versionNameSuffix = "-voicefix-v2.1"
+            versionNameSuffix = "-voicefix-v2.2"
         }
         release {
             optimization {

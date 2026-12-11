@@ -25,16 +25,35 @@ jobs:
           java-version: '22'
           distribution: 'temurin'
 
+      - name: Restore persistent VoiceFix signing key
+        if: github.event_name != 'pull_request'
+        env:
+          VOICEFIX_KEYSTORE_B64: ${{ secrets.VOICEFIX_KEYSTORE_B64 }}
+          VOICEFIX_KEYSTORE_PASSWORD: ${{ secrets.VOICEFIX_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$VOICEFIX_KEYSTORE_B64" && test -n "$VOICEFIX_KEYSTORE_PASSWORD"
+          umask 077
+          printf '%s' "$VOICEFIX_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/voicefix.p12"
+          keytool -list -keystore "$RUNNER_TEMP/voicefix.p12" -storetype PKCS12 -storepass:env VOICEFIX_KEYSTORE_PASSWORD -alias voicefix >/dev/null
+          echo "VOICEFIX_KEYSTORE_PATH=$RUNNER_TEMP/voicefix.p12" >> "$GITHUB_ENV"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run Code Linting
+        env:
+          VOICEFIX_KEYSTORE_PASSWORD: ${{ secrets.VOICEFIX_KEYSTORE_PASSWORD }}
         run: ./gradlew lint
 
       - name: Run Unit Tests
+        env:
+          VOICEFIX_KEYSTORE_PASSWORD: ${{ secrets.VOICEFIX_KEYSTORE_PASSWORD }}
         run: ./gradlew test
 
       - name: Build APK (Debug)
+        env:
+          VOICEFIX_KEYSTORE_PASSWORD: ${{ secrets.VOICEFIX_KEYSTORE_PASSWORD }}
         run: ./gradlew assembleDebug
 
       - name: Upload Lint & Test Reports

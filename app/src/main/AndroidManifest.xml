@@ -33,7 +33,7 @@
         android:enableOnBackInvokedCallback="true"
         android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="VoiceFix 2.1"
+        android:label="VoiceFix 2.2"
         android:supportsRtl="true"
         android:theme="@style/AppTheme"
         tools:targetApi="tiramisu">
@@ -584,6 +584,17 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- Optional notification access for the user's ChatGPT Voice controls. -->
+        <service
+            android:name=".service.VoiceControlService"
+            android:exported="true"
+            android:label="VoiceFix controls"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <!--assistant quick settings tile service-->
 

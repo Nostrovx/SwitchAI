@@ -16,6 +16,8 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import com.wstxda.switchai.activity.AssistantActivity
+import com.wstxda.switchai.logic.PreferenceHelper
+import com.wstxda.switchai.utils.Constants
 import com.wstxda.switchai.utils.Assistant
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -42,6 +44,13 @@ class AssistantService : AssistantActivity() {
             return
         }
 
+        val prefs = PreferenceHelper(this)
+        val chatgptVoice = prefs.getString(Constants.DIGITAL_ASSISTANT_SELECT_PREF_KEY, null) ==
+            "chatgpt_assistant" && prefs.getBoolean(Constants.VOICE_INPUT_PREF_KEY, true)
+        val controls = if (chatgptVoice) VoiceControlService.connected else null
+        val endingVoice = controls?.hasVoice() == true
+        if (!endingVoice) controls?.rememberPlayingMedia()
+
         // A trusted device can still have a visible keyguard and a sleeping display.
         val keyguard = getSystemService(KeyguardManager::class.java)
         val power = getSystemService(PowerManager::class.java)
@@ -60,12 +69,37 @@ class AssistantService : AssistantActivity() {
         }
 
         openAndFinish {
+            if (endingVoice && controls != null) {
+                // Never reset HFP during the live call: it may disrupt the microphone.
+                controls.holdMediaResume()
+                try {
+                    if (controls.endVoice()) {
+                        val ended = withTimeoutOrNull(6000L) {
+                            while (controls.hasVoice()) delay(100L)
+                            true
+                        } == true
+                        if (ended) {
+                            // Wait until ChatGPT releases communication audio.
+                            val audio = getSystemService(AudioManager::class.java)
+                            withTimeoutOrNull(2500L) {
+                                while (audio?.mode == AudioManager.MODE_IN_COMMUNICATION ||
+                                    audio?.mode == AudioManager.MODE_IN_CALL) delay(100L)
+                            }
+                            resetHeadsetVoiceBeforeLaunch()
+                        } else Log.w("VoiceFixControls", "End requested; Voice notification still active")
+                    }
+                } finally {
+                    controls.releaseMediaResume()
+                }
+                return@openAndFinish
+            }
             // Preserve v2's HFP acknowledgement, even if keyguard dismissal fails.
             resetHeadsetVoiceBeforeLaunch()
             if (!needsWake || awaitUsableDisplay(keyguard, power)) {
                 Log.i(LOCK_TAG, "Launching assistant")
                 Assistant.open(this@AssistantService)
             } else {
+                controls?.cancelPendingMedia()
                 Log.i(LOCK_TAG, "Launch cancelled: display/keyguard not ready")
             }
         }
