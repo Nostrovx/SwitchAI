@@ -20,8 +20,8 @@ android {
     buildTypes {
         debug {
             // Install alongside the unmodified SwitchAI, preserving its settings.
-            applicationIdSuffix = ".voicefix"
-            versionNameSuffix = "-voicefix"
+            applicationIdSuffix = ".voicefix2"
+            versionNameSuffix = "-voicefix-v2"
         }
         release {
             optimization {
