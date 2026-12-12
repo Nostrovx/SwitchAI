@@ -12,6 +12,10 @@ import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
+import android.net.Uri
+import com.wstxda.switchai.R
+import com.wstxda.switchai.logic.openAssistant
 import android.util.Log
 import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
@@ -44,6 +48,7 @@ class AssistantService : AssistantActivity() {
             return
         }
 
+        val commandStarted = SystemClock.elapsedRealtime()
         val prefs = PreferenceHelper(this)
         val chatgptVoice = prefs.getString(Constants.DIGITAL_ASSISTANT_SELECT_PREF_KEY, null) ==
             "chatgpt_assistant" && prefs.getBoolean(Constants.VOICE_INPUT_PREF_KEY, true)
@@ -93,12 +98,24 @@ class AssistantService : AssistantActivity() {
                 }
                 return@openAndFinish
             }
-            // Preserve v2's HFP acknowledgement, even if keyguard dismissal fails.
-            resetHeadsetVoiceBeforeLaunch()
+            // Keep the Bluetooth acknowledgement before handing the route to ChatGPT.
+            val handshakeStarted = SystemClock.elapsedRealtime()
+            resetHeadsetVoiceBeforeLaunch(acknowledgementMs = 220L)
+            Log.i("VoiceFixLaunch", "HFP reset: ${SystemClock.elapsedRealtime() - handshakeStarted} ms")
             if (!needsWake || awaitUsableDisplay(keyguard, power)) {
-                controls?.checkBeforeVoiceLaunch()
-                Log.i(LOCK_TAG, "Launching assistant")
-                Assistant.open(this@AssistantService)
+                Log.i("VoiceFixLaunch", "Dispatch after ${SystemClock.elapsedRealtime() - commandStarted} ms; wake=$needsWake")
+                if (chatgptVoice) {
+                    // Same exported deep link as ChatGPTAssistant, without another activity.
+                    openAssistant(
+                        intents = listOf(Intent(Intent.ACTION_VIEW, Uri.parse("https://chatgpt.com/voice")).apply {
+                            setPackage("com.openai.chatgpt")
+                        }),
+                        errorMessage = R.string.assistant_application_not_found
+                    )
+                } else {
+                    Assistant.open(this@AssistantService)
+                }
+                Log.i("VoiceFixLaunch", "Dispatch returned after ${SystemClock.elapsedRealtime() - commandStarted} ms")
             } else {
                 controls?.cancelPendingMedia()
                 Log.i(LOCK_TAG, "Launch cancelled: display/keyguard not ready")
@@ -164,7 +181,7 @@ class AssistantService : AssistantActivity() {
 
     @SuppressLint("MissingPermission") // Explicit runtime check below, before all Bluetooth calls.
     @Suppress("DEPRECATION")
-    private suspend fun resetHeadsetVoiceBeforeLaunch() {
+    private suspend fun resetHeadsetVoiceBeforeLaunch(acknowledgementMs: Long = 300L) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -228,7 +245,7 @@ class AssistantService : AssistantActivity() {
             // Bluetooth stack, then return to the idle voice-recognition state.
             val started = headset.startVoiceRecognition(device)
             Log.i(TAG, "HFP startVoiceRecognition=$started")
-            if (started) delay(300L)
+            if (started) delay(acknowledgementMs)
             val stopped = headset.stopVoiceRecognition(device)
             Log.i(TAG, "HFP stopVoiceRecognition=$stopped")
         } catch (e: Exception) {

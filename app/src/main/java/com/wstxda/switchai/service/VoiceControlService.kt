@@ -68,12 +68,6 @@ class VoiceControlService : NotificationListenerService() {
         }
     }
 
-    suspend fun checkBeforeVoiceLaunch() {
-        try { health.check { noVoiceForHealth() } }
-        catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (e: Exception) { Log.w(TAG, "Pre-launch health check unavailable", e) }
-    }
-
     private val mediaTick = object : Runnable {
         override fun run() {
             if (connected !== this@VoiceControlService) return
@@ -133,7 +127,6 @@ class VoiceControlService : NotificationListenerService() {
         endRequestedAt = -10000L
         lastActionSignature = ""
         volumeMonitor.stop()
-        VoiceRouteExperiment.stop(this)
         hfpMonitor.stop()
         lastPlaying = null
         launchGraceUntil = SystemClock.elapsedRealtime() + 10000L
@@ -145,12 +138,12 @@ class VoiceControlService : NotificationListenerService() {
         if (connected === this) connected = null
         voice = null
         pendingMedia = null
+        pendingAt = 0L
         restoreMedia = null
         resumeHeld = false
         restoreGeneration++
         stopHealthAndMedia()
         volumeMonitor.stop()
-        VoiceRouteExperiment.stop(this)
         hfpMonitor.stop()
         super.onListenerDisconnected()
     }
@@ -160,7 +153,6 @@ class VoiceControlService : NotificationListenerService() {
         handler.removeCallbacksAndMessages(null)
         stopHealthAndMedia()
         volumeMonitor.stop()
-        VoiceRouteExperiment.stop(this)
         hfpMonitor.stop()
         super.onDestroy()
     }
@@ -178,6 +170,9 @@ class VoiceControlService : NotificationListenerService() {
         if (fresh) {
             restoreGeneration++
             val now = SystemClock.elapsedRealtime()
+            if (pendingAt > 0L && now - pendingAt in 0L..30000L) {
+                Log.i("VoiceFixLaunch", "Voice notification after ${now - pendingAt} ms from headset launch preparation")
+            }
             val current = players()
             val previouslyPlaying = lastPlaying?.takeIf { now - lastPlayingAt <= 2500L }
             val communication = getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_COMMUNICATION
@@ -189,18 +184,12 @@ class VoiceControlService : NotificationListenerService() {
                     it.sessionToken == old.sessionToken && it.playbackState?.state == PlaybackState.STATE_PAUSED
                 } }
             pendingMedia = null
+            pendingAt = 0L
             lastPlaying = null
             lastPauseAt = -10000L
             runCatching { pauseVoiceMedia() }
             Log.i(TAG, "Voice active; restore target=${restoreMedia?.packageName ?: "none"}")
             val voiceKey = n.key
-            // Optional, bounded route request after Voice has settled. No global routing changes.
-            handler.postDelayed({
-                if (connected === this && voice?.key == voiceKey) VoiceRouteExperiment.attempt(this)
-            }, 2200L)
-            handler.postDelayed({
-                if (connected === this && voice?.key == voiceKey) VoiceRouteExperiment.verify(this)
-            }, 4000L)
             // Capture the route after it has settled.
             for (delayMs in listOf(1500L, 4000L)) handler.postDelayed({
                 if (connected === this && voice?.key == voiceKey) runCatching { VoiceAudioInfo.capture(this) }
@@ -254,7 +243,7 @@ class VoiceControlService : NotificationListenerService() {
         Log.i(TAG, "Before Voice: playing=${pendingMedia?.packageName ?: "none"}")
     }
 
-    fun cancelPendingMedia() { pendingMedia = null }
+    fun cancelPendingMedia() { pendingMedia = null; pendingAt = 0L }
     fun holdMediaResume() { resumeHeld = true }
     fun releaseMediaResume() {
         resumeHeld = false

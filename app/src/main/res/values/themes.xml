@@ -34,6 +34,13 @@
 
     <!--app theme base-->
 
+    <style name="AppTheme.VoiceCommand" parent="@style/AppTheme.Transparent">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
     <style name="AppTheme.Base" parent="@style/Theme.Material3.Light.NoActionBar">
         <!--preference theme-->
         <item name="android:colorAccent">?attr/colorPrimary</item>

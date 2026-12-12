@@ -577,7 +577,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:noHistory="true"
-            android:theme="@style/AppTheme.Transparent">
+            android:theme="@style/AppTheme.VoiceCommand">
             <intent-filter>
                 <action android:name="android.intent.action.VOICE_COMMAND" />
                 <action android:name="android.intent.action.VOICE_ASSIST" />

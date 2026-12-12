@@ -6,7 +6,6 @@ import android.content.Intent
 import android.provider.Settings
 import com.wstxda.switchai.activity.MainActivity
 import com.wstxda.switchai.service.VoiceAudioInfo
-import com.wstxda.switchai.service.VoiceRouteExperiment
 import kotlinx.coroutines.delay
 import com.wstxda.switchai.service.VoiceNotificationRecovery
 import androidx.activity.result.contract.ActivityResultContracts
@@ -72,7 +71,7 @@ class MainPreferencesFragment : BasePreferenceFragment() {
         voiceFixRefresh = viewLifecycleOwner.lifecycleScope.launch {
             while (true) {
                 findPreference<Preference>("voicefix_recovery")?.summary = VoiceNotificationRecovery.summary(requireContext())
-                findPreference<Preference>("voicefix_audio_test")?.summary = VoiceAudioInfo.summary(requireContext()) + "\n" + VoiceRouteExperiment.result(requireContext())
+                findPreference<Preference>("voicefix_audio_test")?.summary = VoiceAudioInfo.summary(requireContext())
                 delay(1500L)
             }
         }
@@ -100,7 +99,7 @@ class MainPreferencesFragment : BasePreferenceFragment() {
                     val c = requireContext()
                     val enabled = ChatGptHealthPrefs.enabled(c)
                     AlertDialog.Builder(c).setTitle("ChatGPT automatic restart")
-                        .setMessage(ChatGptHealthPrefs.summary(c) + "\n\nChecks every 5 minutes and before earbud launch. Recycles only cached ChatGPT processes at 80% of the estimated Java heap limit; 30-minute cooldown.")
+                        .setMessage(ChatGptHealthPrefs.summary(c) + "\n\nChecks periodically (every 5 minutes), only while Voice is inactive. Never blocks earbud launch. Recycles only cached ChatGPT processes at 80% of the estimated Java heap limit; 30-minute cooldown.")
                         .setPositiveButton(if (enabled) "Disable" else "Enable") { _, _ ->
                             ChatGptHealthPrefs.setEnabled(c, !enabled)
                             summary = ChatGptHealthPrefs.summary(c)
@@ -125,18 +124,14 @@ class MainPreferencesFragment : BasePreferenceFragment() {
         if (screen != null && findPreference<Preference>("voicefix_audio_test") == null) {
             screen.addPreference(Preference(requireContext()).apply {
                 key = "voicefix_audio_test"
-                title = "Voice audio route / quality test"
+                title = "Voice audio route / diagnostics"
                 isPersistent = false
                 summary = VoiceAudioInfo.summary(requireContext())
                 setOnPreferenceClickListener {
                     val c = requireContext()
-                    val enabled = VoiceRouteExperiment.enabled(c)
-                    AlertDialog.Builder(c).setTitle("Experimental audio routing")
-                        .setMessage(VoiceAudioInfo.summary(c) + "\n\n" + VoiceRouteExperiment.result(c) + "\n\nKeep Phone calls and Media audio enabled. When enabled, the next Voice session tests whether Android exposes A2DP as a communication route. It requests that route only if eligible, verifies selection, and releases its request if rejected or when Voice ends. ChatGPT may retain control; AAC, phone microphone and gestures are not guaranteed. Normal HFP is the default.")
-                        .setPositiveButton(if (enabled) "Disable experiment" else "Enable experiment") { _, _ ->
-                            VoiceRouteExperiment.setEnabled(c, !enabled)
-                            if (enabled) VoiceRouteExperiment.stop(c)
-                        }.setNegativeButton("Close", null).show()
+                    AlertDialog.Builder(c).setTitle("Voice audio diagnostics")
+                        .setMessage(VoiceAudioInfo.summary(c) + "\n\nKeep Phone calls and Media audio enabled. Android and ChatGPT manage the HFP route. Advertised sample rates are not the negotiated Bluetooth codec. The A2DP experiment has been removed.")
+                        .setPositiveButton("Close", null).show()
                     true
                 }
             })

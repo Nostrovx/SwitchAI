@@ -39,7 +39,7 @@ internal object VoiceAudioInfo {
             }
         }.getOrElse { "Audio route unavailable" }
         prefs(c).edit().putString("route", result).putLong("time", System.currentTimeMillis()).apply()
-        Log.i("VoiceFixAudio", result)
+        Log.i("VoiceFixAudio", "$result; negotiated codec not exposed by AudioManager")
     }
     fun summary(c: Context): String {
         val p = prefs(c)
