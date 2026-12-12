@@ -19,6 +19,8 @@ internal class VoiceMuteFeedback(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private var track: AudioTrack? = null
 
+    fun isHeadsetActive(): Boolean = runCatching { headsetActive() }.getOrDefault(false)
+
     @Suppress("DEPRECATION")
     private fun headsetActive(): Boolean {
         val audio = context.getSystemService(AudioManager::class.java) ?: return false
@@ -64,6 +66,65 @@ internal class VoiceMuteFeedback(private val context: Context) {
         }.onFailure {
             stop()
             Log.w("VoiceFixControls", "Mute feedback unavailable", it)
+        }
+    }
+
+    /** Original three-note cues; private gain, no audio focus or global route changes. */
+    fun playSession(opening: Boolean): Boolean {
+        stop()
+        return runCatching {
+            val audio = context.getSystemService(AudioManager::class.java) ?: return false
+            val communication = headsetActive()
+            if (audio.mode == AudioManager.MODE_IN_CALL) return false
+            // If SCO has already ended, a closing tone can use a connected media headset.
+            // Use only an unambiguous Bluetooth output, never intentionally use the speaker.
+            val mediaDevice = if (!communication && !opening && audio.mode == AudioManager.MODE_NORMAL) {
+                audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { device ->
+                    device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            device.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }.singleOrNull()
+            } else null
+            if (!communication && mediaDevice == null) return false
+            val rate = 16000
+            val frequencies = if (opening) doubleArrayOf(600.0, 900.0, 1200.0)
+                else doubleArrayOf(1200.0, 900.0, 600.0)
+            val noteMs = 85
+            val gapMs = 25
+            val stepMs = noteMs + gapMs
+            val duration = stepMs * 2 + noteMs
+            val pcm = ShortArray(rate * duration / 1000) { i ->
+                val ms = i * 1000.0 / rate
+                val note = (ms / stepMs).toInt()
+                val local = ms - note * stepMs
+                if (note !in frequencies.indices || local >= noteMs) 0.toShort()
+                else {
+                    val envelope = min(1.0, min(local / 8.0, (noteMs - local) / 8.0))
+                    (sin(2.0 * PI * frequencies[note] * local / 1000.0) * envelope * 9000.0).toInt().toShort()
+                }
+            }
+            val output = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(if (communication) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(pcm.size * 2).build()
+            track = output
+            check(output.state == AudioTrack.STATE_INITIALIZED || output.state == AudioTrack.STATE_NO_STATIC_DATA)
+            if (mediaDevice != null) check(output.setPreferredDevice(mediaDevice))
+            check(output.write(pcm, 0, pcm.size) == pcm.size)
+            output.setVolume(0.7f)
+            output.play()
+            handler.postDelayed({ if (track === output) stop() }, duration.toLong() + 150L)
+            Log.i("VoiceFixControls", "Playing Voice ${if (opening) "open" else "close"} chime via ${if (communication) "communication" else "Bluetooth media preference"}")
+            true
+        }.getOrElse {
+            stop()
+            Log.w("VoiceFixControls", "Session feedback unavailable", it)
+            false
         }
     }
 

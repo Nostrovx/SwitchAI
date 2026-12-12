@@ -45,6 +45,8 @@ class VoiceControlService : NotificationListenerService() {
     private data class MuteRequest(val key: String, val muted: Boolean, val startedAt: Long)
     private var muteRequest: MuteRequest? = null
     private val muteFeedback = VoiceMuteFeedback(this)
+    private var sessionSoundGeneration = 0L
+    private var headsetSession = false
     private var pendingMedia: MediaController? = null
     private var pendingAt = 0L
     private var restoreMedia: MediaController? = null
@@ -112,7 +114,7 @@ class VoiceControlService : NotificationListenerService() {
         connected = this
         Log.i(TAG, "Notification listener connected")
         runCatching { activeNotifications.firstOrNull(::isVoice) }
-            .getOrNull()?.let(::acceptVoice)
+            .getOrNull()?.let { acceptVoice(it, announceStart = false) }
         stopHealthAndMedia()
         healthScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         runCatching { health.ensureBound() }
@@ -129,8 +131,16 @@ class VoiceControlService : NotificationListenerService() {
         voice = null
         endRequestedAt = -10000L
         lastActionSignature = ""
+        ++sessionSoundGeneration
         clearMuteFeedback()
         volumeMonitor.stop()
+        // Attempt the close chime before the existing 900 ms media-resume delay.
+        // ChatGPT may already have released SCO, so use the same headset's media
+        // route when it is unambiguous. Never request a new communication route.
+        if (headsetSession || muteFeedback.isHeadsetActive()) {
+            muteFeedback.playSession(opening = false)
+        }
+        headsetSession = false
         hfpMonitor.stop()
         lastPlaying = null
         launchGraceUntil = SystemClock.elapsedRealtime() + 10000L
@@ -147,6 +157,8 @@ class VoiceControlService : NotificationListenerService() {
         resumeHeld = false
         restoreGeneration++
         stopHealthAndMedia()
+        ++sessionSoundGeneration
+        headsetSession = false
         clearMuteFeedback()
         volumeMonitor.stop()
         hfpMonitor.stop()
@@ -157,13 +169,15 @@ class VoiceControlService : NotificationListenerService() {
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
         stopHealthAndMedia()
+        ++sessionSoundGeneration
+        headsetSession = false
         clearMuteFeedback()
         volumeMonitor.stop()
         hfpMonitor.stop()
         super.onDestroy()
     }
 
-    private fun acceptVoice(n: StatusBarNotification) {
+    private fun acceptVoice(n: StatusBarNotification, announceStart: Boolean = true) {
         val fresh = voice == null
         voice = n
         confirmMuteIfChanged(n)
@@ -225,7 +239,32 @@ class VoiceControlService : NotificationListenerService() {
                 Log.i(TAG, "HFP hang-up received; requesting ChatGPT Hang Up")
                 endVoice()
             }
+            startSessionFeedback(voiceKey, announceStart)
         }
+    }
+
+    private fun startSessionFeedback(voiceKey: String, announce: Boolean) {
+        val token = ++sessionSoundGeneration
+        headsetSession = false
+        muteFeedback.stop() // Never let a previous closing chime overlap a new session.
+        // Notification delivery can precede SCO routing. Retry only within this session.
+        handler.post(object : Runnable {
+            private var attempts = 0
+            override fun run() {
+                if (connected !== this@VoiceControlService || sessionSoundGeneration != token ||
+                    voice?.key != voiceKey || endRequestedAt >= 0L) return
+                if (muteFeedback.isHeadsetActive()) {
+                    headsetSession = true
+                    // Do not interrupt a confirmed mute tone or announce a listener reconnect.
+                    if (announce && lastMuteAt < 0L && muteRequest == null) {
+                        volumeMonitor.suppressFeedbackEcho()
+                        muteFeedback.playSession(opening = true)
+                    }
+                    return
+                }
+                if (++attempts < 12) handler.postDelayed(this, 100L)
+            }
+        })
     }
 
     fun hasVoice(): Boolean = voice != null
@@ -326,6 +365,7 @@ class VoiceControlService : NotificationListenerService() {
             return
         }
         if (reportedMuted(n) != request.muted) return
+        if (muteFeedback.isHeadsetActive()) headsetSession = true
         muteRequest = null
         voice = n // Also refresh the current action when confirmation came from polling.
         Log.i(TAG, "ChatGPT confirmed microphone ${if (request.muted) "muted" else "unmuted"}")
