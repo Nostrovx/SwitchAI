@@ -25,13 +25,14 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     private var pendingSpeaker = false
     private var suppressUntil = 0L
     private var restoreAttempts = 0
+    private var lastRestoreAt = -10000L
     private data class Levels(val call: Int, val sco: Int?)
 
     private val poll = object : Runnable {
         override fun run() {
             if (allowed == null) return
             runCatching { sample() }.onFailure { Log.w(TAG, "Volume sample failed", it); resetRoute() }
-            if (allowed != null) handler.postDelayed(this, 150L)
+            if (allowed != null) handler.postDelayed(this, if (route != null) 50L else 150L)
         }
     }
 
@@ -94,9 +95,19 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             Log.d(TAG, "HFP speaker command ignored (route/arming/debounce)")
             return
         }
-        if (pendingAt == 0L) pendingAt = now
+        if (suppressUntil != 0L) {
+            // A fresh raw event identifies a new gesture; keep the pre-gesture gain.
+            suppressUntil = 0L
+            restoreAttempts = 0
+        }
+        if (pendingAt == 0L) {
+            pendingAt = now
+            restoreAttempts = 0
+        }
         pendingSpeaker = true
         Log.i(TAG, "HFP speaker command accepted; volume delta not required")
+        // Do not wait for the next poll or the gesture coalescing timer to restore gain.
+        runCatching { sample() }.onFailure { Log.w(TAG, "Immediate volume sample failed", it) }
     }
 
     private fun sample() {
@@ -115,27 +126,34 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         if (now < armAt) { baseline = current; return }
         val saved = baseline ?: return
         if (now < suppressUntil) {
-            // Restore any delayed duplicate delta once more, never trigger a second mute.
-            if (current != saved && restoreAttempts < 2) restore(saved, current)
+            // Catch delayed absolute-volume echoes without issuing another mute action.
+            if (current != saved && restoreAttempts < MAX_RESTORES) restore(saved, current)
             return
         }
-        if (restoreAttempts != 0) {
-            // A rejected restoration must not become an endless stream of mute events.
-            baseline = current
+        if (suppressUntil != 0L) {
+            suppressUntil = 0L
+            val exhausted = restoreAttempts >= MAX_RESTORES
             restoreAttempts = 0
-            // Preserve a new explicit speaker command at the end of the debounce window.
-            if (!pendingSpeaker) return
+            if (current != saved && exhausted) {
+                // If the OEM rejected repeated restores, adopt actual gain once; no phantom mute.
+                Log.w(TAG, "Volume restoration incomplete: wanted $saved, actual $current")
+                baseline = current
+                return
+            }
         }
-        if (current != baseline && pendingAt == 0L) pendingAt = now
-        if (pendingAt == 0L || now - pendingAt < 220L) return
+        if (current != saved && pendingAt == 0L) {
+            pendingAt = now
+            restoreAttempts = 0
+        }
+        if (pendingAt == 0L) return
+        // Preserve the pre-gesture volume immediately; coalesce raw and fallback events separately.
+        if (current != saved && restoreAttempts < MAX_RESTORES) restore(saved, current)
+        if (now - pendingAt < 120L) return
         val explicit = pendingSpeaker
         pendingAt = 0L
         pendingSpeaker = false
-        suppressUntil = now + 850L
-        restoreAttempts = 0
-        val target = baseline ?: return
-        Log.i(TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $target -> $current")
-        if (current != target) restore(target, current)
+        suppressUntil = now + 900L
+        Log.i(TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $saved -> $current")
         // At a volume limit no restoration is needed and no fake volume change is made.
         if (allowed?.invoke() == true && headsetRoute() == active) {
             val sent = toggle?.invoke() == true
@@ -143,10 +161,22 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         }
     }
 
+    // Audio feedback uses a private AudioTrack, not a global stream-volume adjustment.
+    // Ignore any delayed speaker-gain echoes around the feedback itself.
+    fun suppressFeedbackEcho() {
+        if (allowed?.invoke() != true || route == null || baseline == null) return
+        pendingAt = 0L
+        pendingSpeaker = false
+        suppressUntil = maxOf(suppressUntil, SystemClock.elapsedRealtime() + 400L)
+    }
+
     private fun restore(saved: Levels, current: Levels) {
         val a = audio ?: return
-        restoreAttempts++
         if (allowed?.invoke() != true || route == null || headsetRoute() != route) return
+        val now = SystemClock.elapsedRealtime()
+        if (restoreAttempts > 0 && now - lastRestoreAt < 100L) return
+        lastRestoreAt = now
+        restoreAttempts++
         runCatching {
             if (saved.call != current.call) a.setStreamVolume(AudioManager.STREAM_VOICE_CALL, saved.call, 0)
             // Some OEM builds expose SCO as a separate index; restore only if it still differs.
@@ -160,6 +190,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
 
     private companion object {
         const val TAG = "VoiceFixControls"
+        const val MAX_RESTORES = 6
         // Framework's legacy Bluetooth SCO stream; not exposed as a public SDK constant.
         const val SCO_STREAM = 6
     }

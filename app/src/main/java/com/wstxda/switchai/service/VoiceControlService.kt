@@ -42,6 +42,9 @@ class VoiceControlService : NotificationListenerService() {
     private var lastPlayingAt = 0L
     private var lastPauseAt = -10000L
     private var lastMuteAt = -10000L
+    private data class MuteRequest(val key: String, val muted: Boolean, val startedAt: Long)
+    private var muteRequest: MuteRequest? = null
+    private val muteFeedback = VoiceMuteFeedback(this)
     private var pendingMedia: MediaController? = null
     private var pendingAt = 0L
     private var restoreMedia: MediaController? = null
@@ -126,6 +129,7 @@ class VoiceControlService : NotificationListenerService() {
         voice = null
         endRequestedAt = -10000L
         lastActionSignature = ""
+        clearMuteFeedback()
         volumeMonitor.stop()
         hfpMonitor.stop()
         lastPlaying = null
@@ -143,6 +147,7 @@ class VoiceControlService : NotificationListenerService() {
         resumeHeld = false
         restoreGeneration++
         stopHealthAndMedia()
+        clearMuteFeedback()
         volumeMonitor.stop()
         hfpMonitor.stop()
         super.onListenerDisconnected()
@@ -152,6 +157,7 @@ class VoiceControlService : NotificationListenerService() {
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
         stopHealthAndMedia()
+        clearMuteFeedback()
         volumeMonitor.stop()
         hfpMonitor.stop()
         super.onDestroy()
@@ -160,6 +166,7 @@ class VoiceControlService : NotificationListenerService() {
     private fun acceptVoice(n: StatusBarNotification) {
         val fresh = voice == null
         voice = n
+        confirmMuteIfChanged(n)
         val signature = n.notification.actions.orEmpty().joinToString(" | ") {
             "${it.title} (${semantic(it)})"
         }
@@ -298,14 +305,63 @@ class VoiceControlService : NotificationListenerService() {
         true
     }.getOrElse { Log.w(TAG, "Voice action failed", it); false }
 
+    private fun muteAction(n: StatusBarNotification): Notification.Action? =
+        n.notification.actions.orEmpty().singleOrNull {
+            actionText(it) in setOf("mute", "unmute", "mute microphone", "unmute microphone", "mute mic", "unmute mic")
+        }
+
+    // The action says what the NEXT tap will do: "Unmute" means currently muted.
+    private fun reportedMuted(n: StatusBarNotification): Boolean? =
+        muteAction(n)?.let { actionText(it).startsWith("unmute") }
+
+    private fun clearMuteFeedback() {
+        muteRequest = null
+        muteFeedback.stop()
+    }
+
+    private fun confirmMuteIfChanged(n: StatusBarNotification) {
+        val request = muteRequest ?: return
+        if (request.key != n.key || SystemClock.elapsedRealtime() - request.startedAt > 2500L) {
+            muteRequest = null
+            return
+        }
+        if (reportedMuted(n) != request.muted) return
+        muteRequest = null
+        voice = n // Also refresh the current action when confirmation came from polling.
+        Log.i(TAG, "ChatGPT confirmed microphone ${if (request.muted) "muted" else "unmuted"}")
+        volumeMonitor.suppressFeedbackEcho()
+        muteFeedback.play(request.muted)
+    }
+
     private fun toggleMute(): Boolean {
         val now = SystemClock.elapsedRealtime()
         if (!hasVoice() || now - lastMuteAt < 850L || now - endRequestedAt < 1800L) return false
-        val mute = voice?.notification?.actions.orEmpty().singleOrNull {
-            actionText(it) in setOf("mute", "unmute", "mute microphone", "unmute microphone", "mute mic", "unmute mic")
-        } ?: run { Log.w(TAG, "No unambiguous native mute action"); return false }
-        if (!sendAction(mute)) return false
+        if (muteRequest != null) return false
+        val notification = voice ?: return false
+        val mute = muteAction(notification) ?: run {
+            Log.w(TAG, "No unambiguous native mute action"); return false
+        }
+        val request = MuteRequest(notification.key, !actionText(mute).startsWith("unmute"), now)
+        muteRequest = request
+        if (!sendAction(mute)) {
+            muteRequest = null
+            return false
+        }
         lastMuteAt = now
+        // Most versions repost the notification when the mic changes state.
+        // Also look for an updated active notification in case the callback is delayed.
+        for (delayMs in listOf(200L, 500L, 1000L, 1800L)) handler.postDelayed({
+            if (muteRequest === request && voice?.key == request.key) {
+                runCatching { activeNotifications.firstOrNull { it.key == request.key } }
+                    .getOrNull()?.let(::confirmMuteIfChanged)
+            }
+        }, delayMs)
+        handler.postDelayed({
+            if (muteRequest === request) {
+                muteRequest = null
+                Log.w(TAG, "Mute action not confirmed by ChatGPT; no confirmation sound")
+            }
+        }, 2500L)
         return true
     }
 
@@ -323,6 +379,7 @@ class VoiceControlService : NotificationListenerService() {
                 t.startsWith("stop voice") || t.startsWith("leave voice")
         } ?: run { Log.w(TAG, "No unambiguous end action; not guessing"); return false }
         endRequestedAt = now
+        clearMuteFeedback()
         return sendAction(end)
     }
 
