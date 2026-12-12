@@ -30,7 +30,7 @@ internal class VoiceHfpMonitor(private val context: Context) {
         val token = ++generation
         val startedAt = System.currentTimeMillis()
         val args = Shizuku.UserServiceArgs(ComponentName(context, VoiceHfpShellService::class.java))
-            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(2)
+            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(3)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
                 if (generation != token || binding !== this) return

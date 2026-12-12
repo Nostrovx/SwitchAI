@@ -1,10 +1,11 @@
 package com.wstxda.switchai.service
 
 import android.os.IBinder
+import android.util.Log
 import androidx.annotation.Keep
 import kotlin.system.exitProcess
 
-/** Shizuku user service: read one Bluetooth log tag; never persist or return raw logs. */
+/** Shizuku user service: read narrowly filtered Bluetooth log tags; never persist or return raw logs. */
 @Keep
 class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
     private var generation = 0L
@@ -30,8 +31,8 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
             var child: Process? = null
             try {
                 // -T 1 follows live events; reject any buffered event from before start.
-                val running = ProcessBuilder("/system/bin/logcat", "-b", "main", "-v", "epoch",
-                    "-T", "1", "-s", "bt_btif_hf:D", "*:S").redirectErrorStream(true).start()
+                val running = ProcessBuilder("/system/bin/logcat", "-b", "main", "-b", "system", "-v", "epoch",
+                    "-T", "1", "-s", "bt_btif_hf:V", "oplus_btif_hf:V", "HeadsetStateMachine:V", "*:S").redirectErrorStream(true).start()
                 child = running
                 synchronized(this) {
                     if (generation != token) { running.destroy(); return@Thread }
@@ -43,10 +44,16 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
                 running.inputStream.bufferedReader().use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
-                        // Canonical bt_btif_hf only, not the duplicate oplus_btif_hf entry.
-                        val hangUp = line.contains("HF Upstream event:BTA_AG_AT_CHUP_EVT(")
-                        val speaker = line.contains("HF Upstream event:BTA_AG_SPK_EVT(") ||
-                            line.contains("HF Upstream event:BTA_AG_AT_VGS_EVT(")
+                        // Preserve the original canonical hang-up path. For speaker gain,
+                        // accept the OEM duplicate or Android's incoming stack event too.
+                        val canonical = line.contains(" bt_btif_hf:")
+                        val oplus = line.contains(" oplus_btif_hf:")
+                        val hangUp = canonical && line.contains("HF Upstream event:BTA_AG_AT_CHUP_EVT(")
+                        val nativeSpeaker = (canonical || oplus) && line.contains("HF Upstream event:") && (
+                            line.contains("BTA_AG_SPK_EVT(") || line.contains("BTA_AG_AT_VGS_EVT("))
+                        val stackSpeaker = line.contains(" HeadsetStateMachine:") &&
+                            line.contains("STACK_EVENT:") && SPEAKER_STACK_EVENT.containsMatchIn(line)
+                        val speaker = nativeSpeaker || stackSpeaker
                         if (!hangUp && !speaker) continue
                         val stamp = line.trimStart().substringBefore(' ').toDoubleOrNull() ?: continue
                         val eventMs = (stamp * 1000).toLong()
@@ -57,8 +64,11 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
                             lastEvent = eventMs
                             callback.onHangUp(eventMs)
                         } else {
-                            if (eventMs - lastSpeaker < 250L) continue
+                            // Native, Oplus and Java logs can describe the same command.
+                            // The app-side suppression window also covers delayed volume echoes.
+                            if (eventMs - lastSpeaker < 500L) continue
                             lastSpeaker = eventMs
+                            Log.i("VoiceFixHfp", "Incoming speaker command: ${if (stackSpeaker) "stack" else if (oplus) "oplus" else "native"}")
                             callback.onSpeakerVolume(eventMs)
                         }
                     }
@@ -87,6 +97,11 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
         if (binder != null && recipient != null) runCatching { binder.unlinkToDeath(recipient, 0) }
         callbackBinder = null
         death = null
+    }
+
+    private companion object {
+        // AOSP speaker volume type is 0; microphone gain (1) is NOT a mute gesture.
+        private val SPEAKER_STACK_EVENT = Regex("""EVENT_TYPE_VOLUME_CHANGED(?:\[\d+\])?,\s*valInt=0(?:,|\s|$)""")
     }
 
     override fun destroy() {

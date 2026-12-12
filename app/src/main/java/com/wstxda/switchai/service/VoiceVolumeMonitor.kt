@@ -22,6 +22,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     private var baseline: Levels? = null
     private var armAt = 0L
     private var pendingAt = 0L
+    private var pendingSpeaker = false
     private var suppressUntil = 0L
     private var restoreAttempts = 0
     private data class Levels(val call: Int, val sco: Int?)
@@ -61,6 +62,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         baseline = null
         armAt = 0L
         pendingAt = 0L
+        pendingSpeaker = false
         suppressUntil = 0L
         restoreAttempts = 0
     }
@@ -88,9 +90,13 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         val now = SystemClock.elapsedRealtime()
         val active = runCatching { headsetRoute() }.getOrNull()
         if (allowed?.invoke() != true || route == null || active != route ||
-            now < armAt || now < suppressUntil) return
+            now < armAt || now < suppressUntil) {
+            Log.d(TAG, "HFP speaker command ignored (route/arming/debounce)")
+            return
+        }
         if (pendingAt == 0L) pendingAt = now
-        Log.d(TAG, "HFP speaker-volume event")
+        pendingSpeaker = true
+        Log.i(TAG, "HFP speaker command accepted; volume delta not required")
     }
 
     private fun sample() {
@@ -117,17 +123,24 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             // A rejected restoration must not become an endless stream of mute events.
             baseline = current
             restoreAttempts = 0
-            return
+            // Preserve a new explicit speaker command at the end of the debounce window.
+            if (!pendingSpeaker) return
         }
-        if (current != saved && pendingAt == 0L) pendingAt = now
+        if (current != baseline && pendingAt == 0L) pendingAt = now
         if (pendingAt == 0L || now - pendingAt < 220L) return
+        val explicit = pendingSpeaker
         pendingAt = 0L
+        pendingSpeaker = false
         suppressUntil = now + 850L
         restoreAttempts = 0
-        Log.i(TAG, "Voice volume gesture: $saved -> $current")
-        if (current != saved) restore(saved, current)
-        else restoreAttempts = 1 // rebase at the end of the debounce window
-        if (allowed?.invoke() == true && headsetRoute() == active) toggle?.invoke()
+        val target = baseline ?: return
+        Log.i(TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $target -> $current")
+        if (current != target) restore(target, current)
+        // At a volume limit no restoration is needed and no fake volume change is made.
+        if (allowed?.invoke() == true && headsetRoute() == active) {
+            val sent = toggle?.invoke() == true
+            Log.i(TAG, "Voice mute action sent=$sent")
+        }
     }
 
     private fun restore(saved: Levels, current: Levels) {
