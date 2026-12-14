@@ -41,6 +41,12 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Fetch pinned Sherpa-ONNX Android library
+        run: |
+          mkdir -p app/libs
+          curl --fail --location --retry 3 --output app/libs/sherpa-onnx-1.12.20.aar https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/8d4c5a32ac023c588e1a6532f187e0d17e46765e/android/aar/1.12.20/sherpa-onnx-static-link-onnxruntime-1.12.20.aar
+          echo 'f12576580e15149fb8727b7027f424c20392ef50edf4cbcb02bdf2985d9ea2ea  app/libs/sherpa-onnx-1.12.20.aar' | sha256sum -c -
+
       - name: Run Code Linting
         env:
           VOICEFIX_KEYSTORE_PASSWORD: ${{ secrets.VOICEFIX_KEYSTORE_PASSWORD }}

@@ -11,6 +11,10 @@ import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Button
+import android.widget.Spinner
+import android.widget.ArrayAdapter
+import android.widget.AdapterView
+import android.view.View
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,6 +41,16 @@ class LocalVoiceActivity : BaseActivity() {
     private lateinit var commands: CheckBox
     private lateinit var ttsStatus: TextView
     private var model: Model? = null
+    private val whisper = WhisperLocal()
+    private var useWhisper = false
+    private var whisperBusy = false
+    private lateinit var selector: Spinner
+    private lateinit var strictTts: CheckBox
+    private lateinit var testTts: Button
+    private var ttsTest = false
+    private var wasDesired = true
+    private fun selectedInstalled() = if (useWhisper) WhisperFiles.installed(filesDir) else LocalVoiceModel.installed(filesDir)
+
     private var recognizer: Recognizer? = null
     private var speech: SpeechService? = null
     private var tts: TextToSpeech? = null
@@ -70,7 +84,7 @@ class LocalVoiceActivity : BaseActivity() {
         column.addView(Button(this).apply { text = "Back to SwitchAI"; setOnClickListener { finish() } })
         column.addView(TextView(this).apply { text = "Local Voice Lab"; textSize = 26f })
         column.addView(TextView(this).apply {
-            text = "Vosk 0.3.75 · English small model · offline recognition\nSay GPT to launch Voice. Other speech is only echoed. No cloud fallback."
+            text = "Offline recognition · Vosk or Whisper Base English\nGPT / G P T / Chat GPT opens Voice if execution is enabled. Recognition never uses the cloud."
             textSize = 15f; setPadding(0, px(12), 0, px(16))
         })
         status = TextView(this).apply { text = "Initializing…"; textSize = 17f }
@@ -83,20 +97,32 @@ class LocalVoiceActivity : BaseActivity() {
             text = "Command-only vocabulary (GPT test)"
             setOnCheckedChangeListener { _, _ -> if (active && desired && !loading && !launching) { stopSession(); begin() } }
         }
+        selector = Spinner(this).apply {
+            adapter = ArrayAdapter(this@LocalVoiceActivity, android.R.layout.simple_spinner_dropdown_item,
+                listOf("Vosk Small English · 41 MB", "Whisper Base English INT8 · 161 MB"))
+            setSelection(if (getPreferences(MODE_PRIVATE).getBoolean("whisper", false)) 1 else 0)
+        }
+        useWhisper = selector.selectedItemPosition == 1
+        strictTts = CheckBox(this).apply {
+            text = "Strict offline TTS only"; isChecked = getPreferences(MODE_PRIVATE).getBoolean("strict_tts", false)
+            setOnCheckedChangeListener { _, checked ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("strict_tts", checked).apply()
+                stopSession(); initTts(); if (desired) begin()
+            }
+        }
+        testTts = Button(this).apply { text = "Test system voice"; isEnabled = false; setOnClickListener { testVoice() } }
         runButton = Button(this).apply { setOnClickListener {
-            if (!LocalVoiceModel.installed(filesDir) && model == null) {
-                desired = true; consecutiveErrors = 0; prepareModel(allowDownload = true)
+            if (!selectedInstalled()) {
+                desired = true; consecutiveErrors = 0
+                if (useWhisper) prepareWhisper() else prepareModel(allowDownload = true)
             } else {
                 desired = !desired; consecutiveErrors = 0; updateButton()
                 if (desired) begin() else { stopSession(); status.text = "Stopped" }
             }
         } }
         history = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
-        column.addView(status); column.addView(live); column.addView(latency); column.addView(echo); column.addView(ttsStatus)
-        column.addView(Button(this).apply {
-            text = "Install offline TTS (Sherpa-ONNX)"
-            setOnClickListener { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://k2-fsa.github.io/sherpa/onnx/tts/apk-engine.html"))) } }
-        })
+        column.addView(selector); column.addView(status); column.addView(live); column.addView(latency)
+        column.addView(echo); column.addView(ttsStatus); column.addView(strictTts); column.addView(testTts)
         column.addView(Button(this).apply {
             text = "Android text-to-speech settings"
             setOnClickListener { runCatching { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }.onFailure { ttsStatus.text = "Open Android settings and search for text-to-speech." } }
@@ -105,6 +131,20 @@ class LocalVoiceActivity : BaseActivity() {
         column.addView(TextView(this).apply { text = "Recognized speech (this session)"; textSize = 18f; setPadding(0, px(20), 0, px(8)) })
         column.addView(history)
         setContentView(ScrollView(this).apply { addView(column) })
+        commands.isEnabled = !useWhisper
+        if (useWhisper) execute.isChecked = false
+        selector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val next = position == 1
+                if (next == useWhisper || loading) return
+                stopSession(); useWhisper = next; desired = true; consecutiveErrors = 0
+                getPreferences(MODE_PRIVATE).edit().putBoolean("whisper", next).apply()
+                commands.isEnabled = !next
+                if (next) execute.isChecked = false
+                latency.text = "Recognition timing: —"; updateButton(); if (active) begin()
+            }
+        }
         updateButton()
     }
     override fun onResume() {
@@ -114,15 +154,17 @@ class LocalVoiceActivity : BaseActivity() {
     }
     override fun onPause() { active = false; stopSession(); super.onPause() }
     override fun onDestroy() {
-        destroyed = true; stopSession(); ++ttsGeneration
+        destroyed = true; stopSession(); whisper.close(); ++ttsGeneration
         tts?.shutdown(); tts = null; runCatching { model?.close() }; model = null
         super.onDestroy()
     }
     private fun updateButton() {
         runButton.isEnabled = !loading
-        runButton.text = when { loading -> "Preparing model…"; model == null && !LocalVoiceModel.installed(filesDir) -> "Download English model (~41 MB)"; desired -> "Stop listening"; else -> "Start listening" }
+        selector.isEnabled = !loading
+        runButton.text = when { loading -> "Preparing model…"; !selectedInstalled() -> if (useWhisper) "Download Whisper (~161 MB)" else "Download Vosk (~41 MB)"; desired -> "Stop listening"; else -> "Start listening" }
     }
     private fun stopRecognition() {
+        whisper.cancel(); whisperBusy = false
         val old = speech; speech = null
         runCatching { old?.cancel() }; runCatching { old?.shutdown() }
         val r = recognizer; recognizer = null; runCatching { r?.close() }
@@ -130,12 +172,15 @@ class LocalVoiceActivity : BaseActivity() {
     }
     private fun stopSession() {
         ++generation; ++utterance // queued callbacks are generation/identity guarded
-        stopRecognition(); speaking = false; pendingSpeech = null; pendingCommand = false
+        stopRecognition(); speaking = false; pendingSpeech = null; pendingCommand = false; ttsTest = false
         runCatching { tts?.stop() }
     }
     private fun begin() {
         if (!active || !desired || launching || loading) return
-        if (model == null) {
+        if (useWhisper && !WhisperFiles.installed(filesDir)) {
+            status.text = "Whisper model not installed. Download once; then fully offline."; updateButton(); return
+        }
+        if (!useWhisper && model == null) {
             if (!LocalVoiceModel.installed(filesDir)) {
                 status.text = "English model not installed. Download once; recognition works offline afterwards."
                 updateButton(); return
@@ -174,15 +219,28 @@ class LocalVoiceActivity : BaseActivity() {
             }
         }, "local-voice-model").start()
     }
+    private fun prepareWhisper() {
+        if (loading || destroyed) return
+        loading = true; updateButton(); status.text = "Preparing Whisper model…"
+        Thread({
+            try {
+                WhisperFiles.prepare(filesDir, { destroyed }) { message -> handler.post { if (!destroyed && loading) status.text = message } }
+                handler.post { if (!destroyed) { loading = false; updateButton(); if (active && desired) begin() } }
+            } catch (e: Throwable) { handler.post { if (!destroyed) {
+                loading = false; desired = false; updateButton(); status.text = "Whisper download failed: ${e.message ?: e.javaClass.simpleName}"
+            } } }
+        }, "whisper-download").start()
+    }
     private fun scheduleListen(delay: Long) {
         val token = generation
         handler.postDelayed({ if (token == generation) listen() }, delay)
     }
     private fun listen() {
-        if (!active || !desired || launching || speaking || speech != null || loading) return
+        if (!active || !desired || launching || speaking || speech != null || whisperBusy || loading) return
         if (VoiceControlService.connected?.hasVoice() == true) {
             status.text = "ChatGPT Voice active; waiting for microphone"; scheduleListen(1000L); return
         }
+        if (useWhisper) { listenWhisper(); return }
         val m = model ?: return
         val token = generation
         try {
@@ -195,7 +253,7 @@ class LocalVoiceActivity : BaseActivity() {
                 val value = runCatching { JSONObject(json.orEmpty()).optString("text").trim() }.getOrDefault("")
                 if (value.isBlank() || value.contains("[unk]")) { firstPartialAt = 0L; live.text = "Say something…"; return }
                 val ms = if (firstPartialAt == 0L) null else SystemClock.elapsedRealtime() - firstPartialAt
-                latency.text = "Partial → final: ${ms?.let { "$it ms" } ?: "—"} (includes speech / endpoint)"
+                latency.text = "Partial → final: ${ms?.let { "$it ms" } ?: "—"} (includes speech / endpoint) · process PSS: ${android.os.Debug.getPss() / 1024} MiB"
                 stopRecognition(); consecutiveErrors = 0; accept(value)
             }
             val started = service.startListening(object : RecognitionListener {
@@ -213,42 +271,67 @@ class LocalVoiceActivity : BaseActivity() {
             status.text = if (commands.isChecked) "Listening locally · GPT vocabulary" else "Listening locally · free speech"
         } catch (e: Throwable) { failRecognition(e.message ?: e.javaClass.simpleName) }
     }
+    private fun listenWhisper() {
+        val token = generation
+        whisperBusy = true
+        status.text = "Preparing Whisper · local CPU inference…"
+        fun current() = token == generation && active && desired && useWhisper
+        whisper.listen(WhisperFiles.dir(filesDir), { msg -> handler.post { if (current()) status.text = msg } },
+            { value, ms -> handler.post { if (current()) {
+                whisperBusy = false; consecutiveErrors = 0; latency.text = "Whisper decode: $ms ms · process PSS: ${android.os.Debug.getPss() / 1024} MiB"
+                if (value.isBlank()) scheduleListen(250L) else accept(value)
+            } } }, { message -> handler.post { if (current()) { whisperBusy = false; failRecognition(message) } } })
+    }
     private fun failRecognition(message: String) {
         stopRecognition(); consecutiveErrors++
-        status.text = "Vosk microphone error: $message (attempt $consecutiveErrors)"
+        status.text = "${if (useWhisper) "Whisper" else "Vosk"} recognition error: $message (attempt $consecutiveErrors)"
         if (consecutiveErrors >= 3) { desired = false; updateButton() } else scheduleListen(700L * consecutiveErrors)
     }
     private fun initTts() {
         val token = ++ttsGeneration
-        tts?.shutdown(); tts = null; ttsReady = false; echo.isEnabled = false
-        ttsStatus.text = "Checking selected offline TTS engine…"
+        tts?.shutdown(); tts = null; ttsReady = false; echo.isEnabled = false; testTts.isEnabled = false
+        ttsStatus.text = "Initializing system TTS…"
         tts = TextToSpeech(this) { result -> handler.post {
             if (destroyed || token != ttsGeneration) return@post
             val engine = tts ?: return@post
             if (result == TextToSpeech.SUCCESS) {
-                val localVoice = runCatching { engine.voices?.filter { !it.isNetworkConnectionRequired && it.locale.language == "en" && !it.features.orEmpty().contains("notInstalled") }
-                    ?.sortedWith(compareByDescending<android.speech.tts.Voice> { it.locale.country == "US" }.thenByDescending { it.quality })?.firstOrNull() }.getOrNull()
-                ttsReady = localVoice != null && engine.setVoice(localVoice) == TextToSpeech.SUCCESS
-            }
-            echo.isEnabled = ttsReady
-            ttsStatus.text = if (ttsReady) "Offline TTS ready · ${engine.defaultEngine}" else "Offline TTS unavailable. Install/select Sherpa-ONNX English engine, then return here. Recognition works without TTS."
+                if (strictTts.isChecked) {
+                    val localVoice = runCatching { engine.voices?.filter { !it.isNetworkConnectionRequired && it.locale.language == "en" && !it.features.orEmpty().contains("notInstalled") }
+                        ?.sortedByDescending { it.quality }?.firstOrNull() }.getOrNull()
+                    ttsReady = localVoice != null && engine.setVoice(localVoice) == TextToSpeech.SUCCESS
+                } else {
+                    // Let the system engine handle its own selected voice; not all engines expose Voice metadata.
+                    ttsReady = true
+                }
+                val selected = runCatching { engine.voice }.getOrNull()
+                ttsStatus.text = "${engine.defaultEngine} · ${selected?.locale ?: "system language"} · ${if (ttsReady) "ready" else "language unavailable"} · ${when(selected?.isNetworkConnectionRequired) { true -> "network voice"; false -> "local voice reported"; null -> "network status unknown" }}"
+            } else ttsStatus.text = "System TTS initialization failed ($result). Check Android TTS settings."
+            echo.isEnabled = ttsReady; testTts.isEnabled = ttsReady
         } }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) { handler.post { if (token == ttsGeneration) completeSpeech(utteranceId) } }
-            @Deprecated("Deprecated in Java") override fun onError(utteranceId: String?) { handler.post { if (token == ttsGeneration) completeSpeech(utteranceId) } }
+            @Deprecated("Deprecated in Java") override fun onError(utteranceId: String?) { handler.post { if (token == ttsGeneration) { ttsStatus.text = "System TTS playback failed"; completeSpeech(utteranceId) } } }
         })
+    }
+    private fun testVoice() {
+        if (!ttsReady || speaking) return
+        wasDesired = desired; stopSession(); ttsTest = true; speaking = true
+        val id = "test-${++utterance}"; pendingSpeech = id
+        val sent = runCatching { tts?.speak("Local voice lab. Text to speech test.", TextToSpeech.QUEUE_FLUSH, null, id) }.getOrNull()
+        if (sent != TextToSpeech.SUCCESS) { ttsStatus.text = "System TTS rejected test ($sent)"; completeSpeech(id) }
+        else handler.postDelayed({ if (pendingSpeech == id) { tts?.stop(); completeSpeech(id) } }, 10000L)
     }
     private fun accept(text: String) {
         live.text = text
         val normalized = text.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
-        val command = normalized in setOf("gpt", "geepeetee") && execute.isChecked
+        val command = normalized in setOf("gpt", "geepeetee", "chatgpt", "chatgeepeetee") && execute.isChecked
         lines.addFirst(if (command) "$text → Open GPT Voice" else text)
         while (lines.size > 20) lines.removeLast()
         history.text = lines.joinToString("\n\n")
         pendingCommand = command
         if (echo.isChecked && ttsReady) {
-            speaking = true; val id = "echo-${++utterance}"; pendingSpeech = id; status.text = "Repeating locally…"
+            speaking = true; val id = "echo-${++utterance}"; pendingSpeech = id; status.text = if (strictTts.isChecked) "Repeating locally…" else "Repeating with system TTS…"
             val spoken = if (command) "G P T" else text
             val result = runCatching { tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, id) }.getOrNull()
             if (result == TextToSpeech.SUCCESS) {
@@ -259,7 +342,9 @@ class LocalVoiceActivity : BaseActivity() {
     }
     private fun completeSpeech(id: String?) {
         if (id == null || id != pendingSpeech) return
-        pendingSpeech = null; speaking = false; finishUtterance()
+        pendingSpeech = null; speaking = false
+        if (ttsTest) { ttsTest = false; desired = wasDesired; updateButton(); if (active && desired) begin(); return }
+        finishUtterance()
     }
     private fun finishUtterance() {
         if (!active || !desired) return
