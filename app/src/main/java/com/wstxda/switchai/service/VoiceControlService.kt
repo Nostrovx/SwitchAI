@@ -47,6 +47,10 @@ class VoiceControlService : NotificationListenerService() {
     private val muteFeedback = VoiceMuteFeedback(this)
     private var sessionSoundGeneration = 0L
     private var headsetSession = false
+    private var pendingScreenOff = false
+    private var restoreScreenOff = false
+    private var screenGeneration = 0L
+    private var restoreMediaId: String? = null
     private var pendingMedia: MediaController? = null
     private var pendingAt = 0L
     private var restoreMedia: MediaController? = null
@@ -146,6 +150,7 @@ class VoiceControlService : NotificationListenerService() {
         launchGraceUntil = SystemClock.elapsedRealtime() + 10000L
         Log.i(TAG, "Voice ended; HFP monitor released")
         if (!resumeHeld) scheduleResume()
+        scheduleScreenRestore()
     }
 
     override fun onListenerDisconnected() {
@@ -153,6 +158,9 @@ class VoiceControlService : NotificationListenerService() {
         voice = null
         pendingMedia = null
         pendingAt = 0L
+        pendingScreenOff = false
+        restoreScreenOff = false
+        ++screenGeneration
         restoreMedia = null
         resumeHeld = false
         restoreGeneration++
@@ -168,6 +176,9 @@ class VoiceControlService : NotificationListenerService() {
     override fun onDestroy() {
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
+        ++screenGeneration
+        restoreScreenOff = false
+        pendingScreenOff = false
         stopHealthAndMedia()
         ++sessionSoundGeneration
         headsetSession = false
@@ -204,6 +215,10 @@ class VoiceControlService : NotificationListenerService() {
                 ?: previouslyPlaying?.takeIf { old -> communication && current.any {
                     it.sessionToken == old.sessionToken && it.playbackState?.state == PlaybackState.STATE_PAUSED
                 } }
+            restoreMediaId = runCatching { restoreMedia?.metadata?.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID) }.getOrNull()
+            restoreScreenOff = announceStart && pendingScreenOff && now - pendingAt in 0L..30000L && pendingAt > 0L
+            pendingScreenOff = false
+            ++screenGeneration
             pendingMedia = null
             pendingAt = 0L
             lastPlaying = null
@@ -246,23 +261,26 @@ class VoiceControlService : NotificationListenerService() {
     private fun startSessionFeedback(voiceKey: String, announce: Boolean) {
         val token = ++sessionSoundGeneration
         headsetSession = false
-        muteFeedback.stop() // Never let a previous closing chime overlap a new session.
-        // Notification delivery can precede SCO routing. Retry only within this session.
+        muteFeedback.stop()
         handler.post(object : Runnable {
-            private var attempts = 0
+            private val deadline = SystemClock.elapsedRealtime() + 6500L
+            private var routeSince = 0L
             override fun run() {
                 if (connected !== this@VoiceControlService || sessionSoundGeneration != token ||
                     voice?.key != voiceKey || endRequestedAt >= 0L) return
+                val now = SystemClock.elapsedRealtime()
                 if (muteFeedback.isHeadsetActive()) {
                     headsetSession = true
-                    // Do not interrupt a confirmed mute tone or announce a listener reconnect.
-                    if (announce && lastMuteAt < 0L && muteRequest == null) {
+                    if (!announce || lastMuteAt >= 0L || muteRequest != null) return
+                    if (routeSince == 0L) routeSince = now
+                    if (now - routeSince >= 850L) {
                         volumeMonitor.suppressFeedbackEcho()
-                        muteFeedback.playSession(opening = true)
+                        if (muteFeedback.playSession(opening = true)) return
+                        routeSince = now
                     }
-                    return
-                }
-                if (++attempts < 12) handler.postDelayed(this, 100L)
+                } else routeSince = 0L
+                if (now < deadline) handler.postDelayed(this, 150L)
+                else Log.i(TAG, "Opening chime skipped: Bluetooth route not ready")
             }
         })
     }
@@ -279,17 +297,39 @@ class VoiceControlService : NotificationListenerService() {
         emptyList()
     }
 
-    fun rememberPlayingMedia() {
+    fun rememberPlayingMedia(screenWasOff: Boolean = false) {
         if (hasVoice()) return
         restoreGeneration++
         restoreMedia = null
         pendingAt = SystemClock.elapsedRealtime()
+        ++screenGeneration
+        pendingScreenOff = screenWasOff
+        restoreScreenOff = false
+        Log.i(TAG, "Screen initially off=$screenWasOff")
         launchGraceUntil = pendingAt + 30000L
         pendingMedia = players().firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
         Log.i(TAG, "Before Voice: playing=${pendingMedia?.packageName ?: "none"}")
     }
 
-    fun cancelPendingMedia() { pendingMedia = null; pendingAt = 0L }
+    fun cancelPendingMedia() { pendingMedia = null; pendingAt = 0L; pendingScreenOff = false }
+
+    private fun scheduleScreenRestore() {
+        if (!restoreScreenOff) return
+        restoreScreenOff = false
+        val token = ++screenGeneration
+        // Wait for notification replacement and closing sound; don't toggle power.
+        handler.postDelayed({
+            if (token != screenGeneration || hasVoice() || connected !== this) return@postDelayed
+            if (!runCatching { activeNotifications.none(::isVoice) }.getOrDefault(false)) return@postDelayed
+            healthScope?.launch {
+                val result = VoiceScreenRestore.sleepIfSafe(this@VoiceControlService) {
+                    token == screenGeneration && connected === this@VoiceControlService && !hasVoice() &&
+                        runCatching { activeNotifications.none(::isVoice) }.getOrDefault(false)
+                }
+                Log.i(TAG, "Screen restoration: $result")
+            }
+        }, 800L)
+    }
     fun holdMediaResume() { resumeHeld = true }
     fun releaseMediaResume() {
         resumeHeld = false
@@ -299,30 +339,47 @@ class VoiceControlService : NotificationListenerService() {
     private fun scheduleResume() {
         val target = restoreMedia ?: return
         val generation = ++restoreGeneration
+        val deadline = SystemClock.elapsedRealtime() + 15000L
         handler.postDelayed(object : Runnable {
-            private var retries = 0
+            private fun finish(reason: String) {
+                restoreMedia = null
+                Log.i(TAG, "Media resume: $reason")
+            }
+            private fun retry(reason: String) {
+                if (SystemClock.elapsedRealtime() < deadline) handler.postDelayed(this, 350L)
+                else finish("timed out: $reason (${target.packageName})")
+            }
             override fun run() {
                 if (generation != restoreGeneration || hasVoice() || resumeHeld) return
                 val mode = getSystemService(AudioManager::class.java)?.mode
                 if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
-                    if (++retries <= 10) handler.postDelayed(this, 350L)
-                    else { restoreMedia = null; Log.i(TAG, "Media resume skipped: communication audio remains active") }
-                    return
+                    retry("communication audio remains active"); return
                 }
-                restoreMedia = null
                 val current = players()
                 if (current.any { it.playbackState?.state == PlaybackState.STATE_PLAYING }) {
-                    Log.i(TAG, "Media already playing; no resume needed")
-                    return
+                    finish("already playing"); return
                 }
-                // Exact same session only, never launch an unrelated player or restart stopped media.
-                val match = current.firstOrNull { it.sessionToken == target.sessionToken } ?: return
-                val state = match.playbackState ?: return
-                if (state.state != PlaybackState.STATE_PAUSED) return
-                if (state.actions and (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE) == 0L) return
+                val exact = current.firstOrNull { it.sessionToken == target.sessionToken }
+                val sameApp = current.filter { it.packageName == target.packageName }
+                // A replacement must be unique, paused and expose the same media ID.
+                // Never launch a stopped player or resume a different video blindly.
+                val oldId = restoreMediaId
+                val replacement = sameApp.singleOrNull()?.takeIf {
+                    !oldId.isNullOrBlank() && it.metadata?.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID) == oldId
+                }
+                val match = exact ?: replacement
+                if (match == null) { retry("original session unavailable; no verified replacement"); return }
+                val state = match.playbackState
+                if (state == null || state.state == PlaybackState.STATE_BUFFERING || state.state == PlaybackState.STATE_CONNECTING) {
+                    retry("player not ready"); return
+                }
+                if (state.state != PlaybackState.STATE_PAUSED) { finish("session no longer paused (state=${state.state})"); return }
+                if (state.actions and (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE) == 0L) {
+                    retry("play action unavailable"); return
+                }
                 runCatching { match.transportControls.play() }
-                    .onSuccess { Log.i(TAG, "Resume sent to ${match.packageName}") }
-                    .onFailure { Log.w(TAG, "Media resume failed", it) }
+                    .onSuccess { finish("play sent to ${match.packageName}, replacement=${exact == null}") }
+                    .onFailure { retry("play failed: ${it.javaClass.simpleName}") }
             }
         }, 900L)
     }

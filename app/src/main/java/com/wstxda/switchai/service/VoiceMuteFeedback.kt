@@ -100,7 +100,7 @@ internal class VoiceMuteFeedback(private val context: Context) {
                 if (note !in frequencies.indices || local >= noteMs) 0.toShort()
                 else {
                     val envelope = min(1.0, min(local / 8.0, (noteMs - local) / 8.0))
-                    (sin(2.0 * PI * frequencies[note] * local / 1000.0) * envelope * 9000.0).toInt().toShort()
+                    (sin(2.0 * PI * frequencies[note] * local / 1000.0) * envelope * (if (opening) 9000.0 else 13500.0)).toInt().toShort()
                 }
             }
             val output = AudioTrack.Builder()

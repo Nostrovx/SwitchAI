@@ -54,12 +54,14 @@ class AssistantService : AssistantActivity() {
             "chatgpt_assistant" && prefs.getBoolean(Constants.VOICE_INPUT_PREF_KEY, true)
         val controls = if (chatgptVoice) VoiceControlService.connected else null
         val endingVoice = controls?.hasVoice() == true
-        if (!endingVoice) controls?.rememberPlayingMedia()
+
 
         // A trusted device can still have a visible keyguard and a sleeping display.
         val keyguard = getSystemService(KeyguardManager::class.java)
         val power = getSystemService(PowerManager::class.java)
-        val needsWake = keyguard?.isKeyguardLocked == true || power?.isInteractive == false
+        val screenWasOff = power?.isInteractive == false
+        if (!endingVoice) controls?.rememberPlayingMedia(screenWasOff)
+        val needsWake = keyguard?.isKeyguardLocked == true || screenWasOff
         Log.i(LOCK_TAG, "Voice command: keyguard=${keyguard?.isKeyguardLocked}, " +
             "deviceLocked=${keyguard?.isDeviceLocked}, interactive=${power?.isInteractive}")
         if (needsWake) {

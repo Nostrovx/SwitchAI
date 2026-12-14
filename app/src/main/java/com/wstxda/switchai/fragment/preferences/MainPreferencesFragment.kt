@@ -89,6 +89,18 @@ class MainPreferencesFragment : BasePreferenceFragment() {
         assistantResourcesManager = AssistantResourcesManager(requireContext())
         setupInitialVisibility()
         val screen = preferenceScreen
+        if (screen != null && findPreference<Preference>("voicefix_local_voice") == null) {
+            screen.addPreference(Preference(requireContext()).apply {
+                key = "voicefix_local_voice"
+                title = "Local Voice Lab (experimental)"
+                summary = "On-device speech recognition, spoken echo and GPT command test"
+                isPersistent = false
+                setOnPreferenceClickListener {
+                    startActivity(Intent(requireContext(), com.wstxda.switchai.activity.LocalVoiceActivity::class.java))
+                    true
+                }
+            })
+        }
         if (screen != null && findPreference<Preference>("voicefix_health") == null) {
             val entry = Preference(requireContext()).apply {
                 key = "voicefix_health"
