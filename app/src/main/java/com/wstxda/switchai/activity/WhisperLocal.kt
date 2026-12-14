@@ -73,10 +73,16 @@ internal class WhisperLocal {
     private val lock = Any()
     private var recording: AudioRecord? = null
     private var engine: OfflineRecognizer? = null
+    private var engineThreads = 0
+    data class Timing(val speechMs: Long, val endpointMs: Long, val decodeMs: Long,
+                      val responseMs: Long, val threads: Int, val forced: Boolean)
+    data class Level(val inputDb: Int, val noiseDb: Int, val thresholdDb: Int, val phase: String)
     fun cancel() { synchronized(lock) { ++epoch; runCatching { recording?.stop() } } }
     fun close() { closed = true; cancel(); worker.execute { engine?.release(); engine = null }; worker.shutdown() }
     @SuppressLint("MissingPermission") // caller checks RECORD_AUDIO
-    fun listen(directory: File, status: (String) -> Unit, result: (String, Long) -> Unit, error: (String) -> Unit) {
+    fun listen(directory: File, silenceMs: Int, requestedThreads: Int,
+               status: (String) -> Unit, level: (Level) -> Unit,
+               result: (String, Timing) -> Unit, error: (String) -> Unit) {
         if (closed) return
         val token = synchronized(lock) { ++epoch; epoch }
         worker.execute {
@@ -84,11 +90,17 @@ internal class WhisperLocal {
             var recorder: AudioRecord? = null
             try {
                 if (!current()) return@execute
+                val threads = if (requestedThreads == 0) minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+                    else requestedThreads.coerceIn(1, 8)
+                if (engine != null && engineThreads != threads) {
+                    engine?.release(); engine = null
+                }
+                if (engine == null) status("Loading Whisper · $threads CPU threads…")
                 val asr = engine ?: OfflineRecognizer(config = OfflineRecognizerConfig(modelConfig = OfflineModelConfig(
                     whisper = OfflineWhisperModelConfig(encoder = File(directory,"base.en-encoder.int8.onnx").absolutePath,
                         decoder = File(directory,"base.en-decoder.int8.onnx").absolutePath, language = "en"),
-                    tokens = File(directory,"base.en-tokens.txt").absolutePath, numThreads = 4, provider = "cpu", modelType = "whisper"
-                ))).also { engine = it }
+                    tokens = File(directory,"base.en-tokens.txt").absolutePath, numThreads = threads, provider = "cpu", modelType = "whisper"
+                ))).also { engine = it; engineThreads = threads }
                 if (!current()) return@execute
                 val rate = 16000
                 val size = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -98,44 +110,78 @@ internal class WhisperLocal {
                 recorder = audio
                 check(audio.state == AudioRecord.STATE_INITIALIZED) { "Microphone unavailable" }
                 synchronized(lock) { if (!current()) return@execute; recording = audio; audio.startRecording() }
-                status("Listening locally · Whisper Base English")
-                val frame = ShortArray(320)
+                status("Calibrating ambient noise · 300 ms…")
+                val frame = ShortArray(320) // 20 ms at 16 kHz
                 val samples = FloatArray(rate * 12)
-                val pre = FloatArray(rate / 4)
+                val pre = FloatArray(rate / 3)
+                val gate = AdaptiveVoiceGate(silenceMs)
                 var prePos = 0; var preCount = 0
-                var count = 0; var voiced = 0; var quiet = 0; var onset = 0; var heard = false
-                var noise = 70.0
+                var count = 0; var heard = false
+                var onsetAt = 0L; var lastVoiceAt = 0L; var endpointAt = 0L
+                var lastMeterAt = 0L; var forced = false; var voicedFrames = 0
+                var previousPhase = ""
                 while (current()) {
-                    val n = audio.read(frame, 0, frame.size)
+                    // Fill a complete frame even if the device returns a short read.
+                    var filled = 0
+                    while (filled < frame.size && current()) {
+                        val n = audio.read(frame, filled, frame.size - filled)
+                        if (!current()) break
+                        check(n > 0) { "Microphone read $n" }
+                        filled += n
+                    }
                     if (!current()) break
-                    check(n > 0) { "Microphone read $n" }
-                    var sum = 0.0; for (i in 0 until n) { val v = frame[i].toDouble(); sum += v*v }
-                    val rms = sqrt(sum/n)
-                    val loud = rms > maxOf(180.0, noise*3.0)
+                    val now = SystemClock.elapsedRealtime()
+                    var sum = 0.0
+                    for (v in frame) { val x = v.toDouble(); sum += x*x }
+                    val rms = sqrt(sum / frame.size)
+                    val state = gate.update(rms)
+                    val phase = when (state) {
+                        AdaptiveVoiceGate.State.CALIBRATING -> "Calibrating"
+                        AdaptiveVoiceGate.State.IDLE, AdaptiveVoiceGate.State.REJECT -> "Listening"
+                        AdaptiveVoiceGate.State.START, AdaptiveVoiceGate.State.VOICE -> "Speech"
+                        AdaptiveVoiceGate.State.QUIET, AdaptiveVoiceGate.State.END -> "Silence"
+                    }
+                    if (phase != previousPhase || now - lastMeterAt >= 100L) {
+                        lastMeterAt = now; previousPhase = phase
+                        level(Level(gate.dbfs(rms).toInt(), gate.dbfs(gate.noise).toInt(), gate.dbfs(gate.threshold).toInt(), phase))
+                    }
                     if (!heard) {
-                        if (!loud) noise = noise*0.98 + rms*0.02
-                        for(i in 0 until n) { pre[prePos] = frame[i]/32768f; prePos=(prePos+1)%pre.size; preCount=minOf(preCount+1,pre.size) }
-                        onset = if(loud) onset+1 else 0
-                        if(onset < 3) continue
-                        heard = true; voiced=onset; status("Speech detected · Whisper")
-                        for(i in 0 until preCount) samples[count++]=pre[(prePos-preCount+i+pre.size)%pre.size]
+                        for (v in frame) { pre[prePos] = v/32768f; prePos = (prePos+1)%pre.size; preCount=minOf(preCount+1,pre.size) }
+                        if (state != AdaptiveVoiceGate.State.START) continue
+                        heard = true; voicedFrames = 3; onsetAt = now - 40L; lastVoiceAt = now
+                        status("Speech detected · Whisper")
+                        for (i in 0 until preCount) samples[count++] = pre[(prePos-preCount+i+pre.size)%pre.size]
                         continue
                     }
-                    for(i in 0 until n) { if(count < samples.size) samples[count++]=frame[i]/32768f }
-                    if(loud) { voiced++; quiet=0 } else quiet++
-                    if(quiet>=32 || count>=samples.size) {
-                        if(voiced>=7) break
-                        heard=false; count=0; voiced=0; quiet=0; onset=0; preCount=0; prePos=0
+                    for (v in frame) { if (count < samples.size) samples[count++] = v/32768f }
+                    if (state == AdaptiveVoiceGate.State.VOICE) { lastVoiceAt = now; voicedFrames++ }
+                    if (state == AdaptiveVoiceGate.State.REJECT) {
+                        heard = false; count = 0; preCount = 0; prePos = 0; voicedFrames = 0
+                        status("Listening locally · Whisper")
+                        continue
+                    }
+                    if (state == AdaptiveVoiceGate.State.END || count >= samples.size) {
+                        endpointAt = now; forced = state != AdaptiveVoiceGate.State.END
+                        break
                     }
                 }
                 synchronized(lock) { if(recording===audio) recording=null; runCatching { audio.stop() } }
                 audio.release(); recorder=null
                 if(!current()) return@execute
-                status("Decoding locally · Whisper")
+                if (voicedFrames < 7 || endpointAt == 0L) {
+                    result("", Timing(0, 0, 0, 0, threads, forced)); return@execute
+                }
+                status("Decoding locally · Whisper ($threads threads)")
+                // Retain a small tail, not the entire endpoint silence, for inference.
+                val endpointMs = (endpointAt - lastVoiceAt).coerceAtLeast(0L)
+                val trimSamples = ((endpointMs - 180L).coerceAtLeast(0L) * rate / 1000L).toInt()
+                val decodeCount = (count - trimSamples).coerceIn(minOf(count, rate / 4), count)
                 val start=SystemClock.elapsedRealtime()
                 val stream=asr.createStream()
-                val text=try { stream.acceptWaveform(samples.copyOf(count),rate); asr.decode(stream); asr.getResult(stream).text.trim() } finally { stream.release() }
-                if(current()) result(text,SystemClock.elapsedRealtime()-start)
+                val text=try { stream.acceptWaveform(samples.copyOf(decodeCount),rate); asr.decode(stream); asr.getResult(stream).text.trim() } finally { stream.release() }
+                val finished = SystemClock.elapsedRealtime()
+                if(current()) result(text, Timing((lastVoiceAt-onsetAt).coerceAtLeast(0L), endpointMs,
+                    finished-start, (finished-lastVoiceAt).coerceAtLeast(0L), threads, forced))
             } catch(e: Throwable) { if(current()) error(e.message ?: e.javaClass.simpleName) }
             finally { recorder?.let { r -> synchronized(lock) { if(recording===r) recording=null; runCatching { r.stop() } }; runCatching { r.release() } } }
         }

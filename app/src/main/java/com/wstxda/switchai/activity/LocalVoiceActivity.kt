@@ -12,6 +12,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Button
 import android.widget.Spinner
+import android.widget.ProgressBar
 import android.widget.ArrayAdapter
 import android.widget.AdapterView
 import android.view.View
@@ -45,6 +46,15 @@ class LocalVoiceActivity : BaseActivity() {
     private var useWhisper = false
     private var whisperBusy = false
     private lateinit var selector: Spinner
+    private lateinit var silenceSelector: Spinner
+    private lateinit var threadsSelector: Spinner
+    private lateinit var meter: ProgressBar
+    private lateinit var meterText: TextView
+    private lateinit var whisperSettings: LinearLayout
+    private val silenceOptions = listOf(300, 400, 500, 650, 800, 1000, 1200, 1500)
+    private val threadOptions = listOf(0, 2, 4, 6, 8)
+    private var silenceMs = 500
+    private var cpuThreads = 0
     private lateinit var strictTts: CheckBox
     private lateinit var testTts: Button
     private var ttsTest = false
@@ -103,6 +113,27 @@ class LocalVoiceActivity : BaseActivity() {
             setSelection(if (getPreferences(MODE_PRIVATE).getBoolean("whisper", false)) 1 else 0)
         }
         useWhisper = selector.selectedItemPosition == 1
+        val prefs = getPreferences(MODE_PRIVATE)
+        silenceMs = prefs.getInt("whisper_silence", 500).takeIf { it in silenceOptions } ?: 500
+        cpuThreads = prefs.getInt("whisper_threads", 0).takeIf { it in threadOptions } ?: 0
+        whisperSettings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        whisperSettings.addView(TextView(this).apply { text = "Whisper · end-of-speech silence"; textSize = 14f })
+        silenceSelector = Spinner(this).apply {
+            adapter = ArrayAdapter(this@LocalVoiceActivity, android.R.layout.simple_spinner_dropdown_item, silenceOptions.map { "$it ms" })
+            setSelection(silenceOptions.indexOf(silenceMs))
+        }
+        whisperSettings.addView(silenceSelector)
+        whisperSettings.addView(TextView(this).apply { text = "Whisper · CPU threads"; textSize = 14f })
+        threadsSelector = Spinner(this).apply {
+            adapter = ArrayAdapter(this@LocalVoiceActivity, android.R.layout.simple_spinner_dropdown_item,
+                threadOptions.map { if (it == 0) "Auto (up to 4)" else "$it threads" })
+            setSelection(threadOptions.indexOf(cpuThreads))
+        }
+        whisperSettings.addView(threadsSelector)
+        meterText = TextView(this).apply { text = "Microphone · — dBFS"; textSize = 13f }
+        meter = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 60; progress = 0 }
+        whisperSettings.addView(meterText); whisperSettings.addView(meter)
+        whisperSettings.visibility = if (useWhisper) View.VISIBLE else View.GONE
         strictTts = CheckBox(this).apply {
             text = "Strict offline TTS only"; isChecked = getPreferences(MODE_PRIVATE).getBoolean("strict_tts", false)
             setOnCheckedChangeListener { _, checked ->
@@ -121,7 +152,7 @@ class LocalVoiceActivity : BaseActivity() {
             }
         } }
         history = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
-        column.addView(selector); column.addView(status); column.addView(live); column.addView(latency)
+        column.addView(selector); column.addView(whisperSettings); column.addView(status); column.addView(live); column.addView(latency)
         column.addView(echo); column.addView(ttsStatus); column.addView(strictTts); column.addView(testTts)
         column.addView(Button(this).apply {
             text = "Android text-to-speech settings"
@@ -133,6 +164,24 @@ class LocalVoiceActivity : BaseActivity() {
         setContentView(ScrollView(this).apply { addView(column) })
         commands.isEnabled = !useWhisper
         if (useWhisper) execute.isChecked = false
+        silenceSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val next = silenceOptions[position]
+                if (next == silenceMs) return
+                silenceMs = next; prefs.edit().putInt("whisper_silence", next).apply()
+                restartWhisperSettings()
+            }
+        }
+        threadsSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val next = threadOptions[position]
+                if (next == cpuThreads) return
+                cpuThreads = next; prefs.edit().putInt("whisper_threads", next).apply()
+                restartWhisperSettings()
+            }
+        }
         selector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -141,6 +190,7 @@ class LocalVoiceActivity : BaseActivity() {
                 stopSession(); useWhisper = next; desired = true; consecutiveErrors = 0
                 getPreferences(MODE_PRIVATE).edit().putBoolean("whisper", next).apply()
                 commands.isEnabled = !next
+                whisperSettings.visibility = if (next) View.VISIBLE else View.GONE
                 if (next) execute.isChecked = false
                 latency.text = "Recognition timing: —"; updateButton(); if (active) begin()
             }
@@ -158,13 +208,20 @@ class LocalVoiceActivity : BaseActivity() {
         tts?.shutdown(); tts = null; runCatching { model?.close() }; model = null
         super.onDestroy()
     }
+    private fun restartWhisperSettings() {
+        if (useWhisper && active && desired && !loading && !launching) {
+            stopSession(); begin()
+        }
+    }
     private fun updateButton() {
         runButton.isEnabled = !loading
         selector.isEnabled = !loading
+        silenceSelector.isEnabled = !loading; threadsSelector.isEnabled = !loading
         runButton.text = when { loading -> "Preparing model…"; !selectedInstalled() -> if (useWhisper) "Download Whisper (~161 MB)" else "Download Vosk (~41 MB)"; desired -> "Stop listening"; else -> "Start listening" }
     }
     private fun stopRecognition() {
         whisper.cancel(); whisperBusy = false
+        if (::meter.isInitialized) { meter.progress = 0; meterText.text = "Microphone · — dBFS" }
         val old = speech; speech = null
         runCatching { old?.cancel() }; runCatching { old?.shutdown() }
         val r = recognizer; recognizer = null; runCatching { r?.close() }
@@ -276,12 +333,23 @@ class LocalVoiceActivity : BaseActivity() {
         whisperBusy = true
         status.text = "Preparing Whisper · local CPU inference…"
         fun current() = token == generation && active && desired && useWhisper
-        whisper.listen(WhisperFiles.dir(filesDir), { msg -> handler.post { if (current()) status.text = msg } },
-            { value, ms -> handler.post { if (current()) {
-                whisperBusy = false; consecutiveErrors = 0; latency.text = "Whisper decode: $ms ms · process PSS: ${android.os.Debug.getPss() / 1024} MiB"
+        whisper.listen(WhisperFiles.dir(filesDir), silenceMs, cpuThreads,
+            { msg -> handler.post { if (current()) status.text = msg } },
+            { level -> handler.post { if (current() && whisperBusy) {
+                meter.progress = (level.inputDb + 60).coerceIn(0, 60)
+                meterText.text = "${level.phase} · input ${level.inputDb} dBFS · noise ${level.noiseDb} · gate ${level.thresholdDb}"
+            } } },
+            { value, timing -> handler.post { if (current()) {
+                whisperBusy = false; consecutiveErrors = 0; meter.progress = 0
+                meterText.text = if (timing.forced) "Recording limit reached" else "Microphone idle"
+                latency.text = "Speech: ${timing.speechMs} ms · endpoint: ${timing.endpointMs} ms\n" +
+                    "Inference: ${timing.decodeMs} ms · response: ${timing.responseMs} ms\n" +
+                    "${timing.threads} threads · process PSS: ${android.os.Debug.getPss() / 1024} MiB" +
+                    if (timing.forced) " · 12 s capture limit" else ""
                 if (value.isBlank()) scheduleListen(250L) else accept(value)
             } } }, { message -> handler.post { if (current()) { whisperBusy = false; failRecognition(message) } } })
     }
+
     private fun failRecognition(message: String) {
         stopRecognition(); consecutiveErrors++
         status.text = "${if (useWhisper) "Whisper" else "Vosk"} recognition error: $message (attempt $consecutiveErrors)"
