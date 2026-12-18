@@ -34,7 +34,10 @@ internal class VoiceMuteFeedback(private val context: Context) {
     fun play(muted: Boolean) {
         stop()
         runCatching {
-            if (!headsetActive()) return
+            if (!headsetActive()) {
+                VoiceDiagnostics.w(context, "VoiceFixControls", "Mute confirmation chime skipped: no communication headset")
+                return
+            }
             val rate = 16000
             val duration = if (muted) 250 else 115
             val frequency = if (muted) 440.0 else 880.0
@@ -62,10 +65,10 @@ internal class VoiceMuteFeedback(private val context: Context) {
             output.setVolume(0.7f) // Private track gain, not the call stream volume.
             output.play()
             handler.postDelayed({ if (track === output) stop() }, duration.toLong() + 150L)
-            Log.i("VoiceFixControls", "Playing ${if (muted) "mute double" else "unmute single"} confirmation tone")
+            VoiceDiagnostics.i(context, "VoiceFixControls", "Playing ${if (muted) "mute double" else "unmute single"} confirmation tone")
         }.onFailure {
             stop()
-            Log.w("VoiceFixControls", "Mute feedback unavailable", it)
+            VoiceDiagnostics.w(context, "VoiceFixControls", "Mute feedback unavailable", it)
         }
     }
 
@@ -119,11 +122,11 @@ internal class VoiceMuteFeedback(private val context: Context) {
             output.setVolume(0.7f)
             output.play()
             handler.postDelayed({ if (track === output) stop() }, duration.toLong() + 150L)
-            Log.i("VoiceFixControls", "Playing Voice ${if (opening) "open" else "close"} chime via ${if (communication) "communication" else "Bluetooth media preference"}")
+            VoiceDiagnostics.i(context, "VoiceFixControls", "Playing Voice ${if (opening) "open" else "close"} chime via ${if (communication) "communication" else "Bluetooth media preference"}")
             true
         }.getOrElse {
             stop()
-            Log.w("VoiceFixControls", "Session feedback unavailable", it)
+            VoiceDiagnostics.w(context, "VoiceFixControls", "Session feedback unavailable", it)
             false
         }
     }

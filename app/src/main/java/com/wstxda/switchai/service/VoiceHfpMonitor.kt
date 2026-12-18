@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import rikka.shizuku.Shizuku
 
@@ -16,21 +17,38 @@ internal class VoiceHfpMonitor(private val context: Context) {
     private var binding: ServiceConnection? = null
     private var serviceArgs: Shizuku.UserServiceArgs? = null
     private var generation = 0L
+    private var startedElapsed = 0L
+    private var heartbeatElapsed = 0L
+    private var ready = false
+
+    fun healthy(): Boolean {
+        if (binding == null) return false
+        val now = SystemClock.elapsedRealtime()
+        return if (ready) now - heartbeatElapsed < 8000L else now - startedElapsed < 10000L
+    }
+    fun status(): String = when {
+        binding == null -> "not bound"
+        !ready -> "connecting"
+        healthy() -> "alive · heartbeat ${SystemClock.elapsedRealtime() - heartbeatElapsed} ms ago"
+        else -> "heartbeat overdue"
+    }
 
     fun start(onSpeakerVolume: () -> Unit, onHangUp: () -> Unit) {
         stop()
-        val ready = runCatching {
+        val authorized = runCatching {
             Shizuku.pingBinder() && !Shizuku.isPreV11() &&
                 Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
-        if (!ready) {
-            Log.w(TAG, "HFP monitor unavailable: Shizuku not running or not authorized")
+        if (!authorized) {
+            VoiceDiagnostics.w(context, TAG, "HFP monitor unavailable: Shizuku not running or not authorized")
             return
         }
         val token = ++generation
+        startedElapsed = SystemClock.elapsedRealtime()
+        VoiceDiagnostics.i(context, TAG, "HFP monitor binding")
         val startedAt = System.currentTimeMillis()
         val args = Shizuku.UserServiceArgs(ComponentName(context, VoiceHfpShellService::class.java))
-            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(3)
+            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(4)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
                 if (generation != token || binding !== this) return
@@ -38,15 +56,25 @@ internal class VoiceHfpMonitor(private val context: Context) {
                     override fun onReady(ok: Boolean) {
                         handler.post {
                             if (generation != token) return@post
-                            Log.i(TAG, "HFP shell monitor ready=$ok")
-                            if (!ok) stop()
+                            if (!ok) {
+                                VoiceDiagnostics.w(context, TAG, "HFP shell monitor failed")
+                                stop()
+                            } else {
+                                if (!ready) VoiceDiagnostics.i(context, TAG, "HFP shell monitor ready=true")
+                                ready = true
+                                heartbeatElapsed = SystemClock.elapsedRealtime()
+                            }
                         }
                     }
                     override fun onHangUp(eventTimeMs: Long) {
                         handler.post {
                             if (generation != token || binding == null) return@post
                             val age = System.currentTimeMillis() - eventTimeMs
-                            if (eventTimeMs < startedAt || age !in 0L..3000L) return@post
+                            if (eventTimeMs < startedAt || age !in 0L..3000L) {
+                                VoiceDiagnostics.d(context, TAG, "HFP hang-up rejected: stale event age=$age")
+                                return@post
+                            }
+                            VoiceDiagnostics.i(context, TAG, "HFP hang-up callback age=$age ms")
                             onHangUp()
                         }
                     }
@@ -54,25 +82,41 @@ internal class VoiceHfpMonitor(private val context: Context) {
                         handler.post {
                             if (generation != token || binding == null) return@post
                             val age = System.currentTimeMillis() - eventTimeMs
-                            if (eventTimeMs < startedAt || age !in 0L..3000L) return@post
+                            if (eventTimeMs < startedAt || age !in 0L..3000L) {
+                                VoiceDiagnostics.d(context, TAG, "HFP speaker event rejected: stale event age=$age")
+                                return@post
+                            }
+                            VoiceDiagnostics.i(context, TAG, "HFP speaker callback age=$age ms")
                             onSpeakerVolume()
                         }
                     }
                     override fun onStopped() {
                         handler.post {
                             if (generation == token) {
-                                Log.w(TAG, "HFP shell monitor stopped")
+                                VoiceDiagnostics.w(context, TAG, "HFP shell monitor stopped")
                                 stop()
                             }
                         }
                     }
                 }
                 runCatching { IVoiceHfpMonitor.Stub.asInterface(binder).start(callback) }
-                    .onFailure { Log.w(TAG, "HFP monitor start failed", it); stop() }
+                    .onFailure { VoiceDiagnostics.w(context, TAG, "HFP monitor start failed", it); stop() }
+            }
+            override fun onBindingDied(name: ComponentName) {
+                if (generation == token && binding === this) {
+                    VoiceDiagnostics.w(context, TAG, "HFP binding died")
+                    stop()
+                }
+            }
+            override fun onNullBinding(name: ComponentName) {
+                if (generation == token && binding === this) {
+                    VoiceDiagnostics.w(context, TAG, "HFP null binding")
+                    stop()
+                }
             }
             override fun onServiceDisconnected(name: ComponentName) {
                 if (generation == token && binding === this) {
-                    Log.w(TAG, "HFP monitor disconnected")
+                    VoiceDiagnostics.w(context, TAG, "HFP monitor disconnected")
                     stop()
                 }
             }
@@ -80,7 +124,7 @@ internal class VoiceHfpMonitor(private val context: Context) {
         binding = connection
         serviceArgs = args
         runCatching { Shizuku.bindUserService(args, connection) }
-            .onFailure { Log.w(TAG, "HFP monitor bind failed", it); stop() }
+            .onFailure { VoiceDiagnostics.w(context, TAG, "HFP monitor bind failed", it); stop() }
     }
 
     fun stop() {
@@ -89,9 +133,12 @@ internal class VoiceHfpMonitor(private val context: Context) {
         val args = serviceArgs
         binding = null
         serviceArgs = null
+        ready = false
+        startedElapsed = 0L
+        heartbeatElapsed = 0L
         if (connection != null && args != null) {
             runCatching { Shizuku.unbindUserService(args, connection, true) }
-                .onFailure { Log.w(TAG, "HFP monitor unbind failed", it) }
+                .onFailure { VoiceDiagnostics.w(context, TAG, "HFP monitor unbind failed", it) }
         }
     }
 

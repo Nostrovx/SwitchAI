@@ -3,6 +3,15 @@ package com.wstxda.switchai.fragment.preferences
 import android.os.Build
 import android.os.Bundle
 import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.wstxda.switchai.service.VoiceDiagnostics
 import android.provider.Settings
 import com.wstxda.switchai.activity.MainActivity
 import com.wstxda.switchai.service.VoiceAudioInfo
@@ -85,10 +94,64 @@ class MainPreferencesFragment : BasePreferenceFragment() {
         }
     }
 
+    private val exportVoiceDiagnostics = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null && isAdded) {
+            val c = requireContext()
+            val result = runCatching {
+                val stream = c.contentResolver.openOutputStream(uri) ?: error("Cannot open export")
+                stream.bufferedWriter().use { it.write(VoiceDiagnostics.snapshot(c)) }
+            }
+            Toast.makeText(c, if (result.isSuccess) "Voice diagnostics exported" else "Export failed", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showVoiceDiagnostics() {
+        val c = requireContext()
+        val dp = c.resources.displayMetrics.density
+        val panel = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), 0)
+        }
+        val output = TextView(c).apply {
+            textSize = 12f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        fun refresh() { output.text = VoiceDiagnostics.snapshot(c) }
+        fun action(title: String, click: () -> Unit) = Button(c).apply { text = title; setOnClickListener { click() } }
+        val row1 = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
+        val row2 = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
+        fun add(row: LinearLayout, button: Button) { row.addView(button, LinearLayout.LayoutParams(0, -2, 1f)) }
+        add(row1, action("Refresh") { refresh() })
+        add(row1, action("Copy") {
+            val clipboard = c.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Voice diagnostics", VoiceDiagnostics.snapshot(c)))
+            Toast.makeText(c, "Copied", Toast.LENGTH_SHORT).show()
+        })
+        add(row2, action("Export TXT") { exportVoiceDiagnostics.launch("voicefix-diagnostics.txt") })
+        add(row2, action("Clear") {
+            AlertDialog.Builder(c).setTitle("Clear Voice diagnostic history?")
+                .setNegativeButton("Cancel", null).setPositiveButton("Clear") { _, _ -> VoiceDiagnostics.clear(c); refresh() }.show()
+        })
+        panel.addView(row1); panel.addView(row2)
+        panel.addView(ScrollView(c).apply { addView(output) }, LinearLayout.LayoutParams(-1, (330 * dp).toInt()))
+        refresh()
+        AlertDialog.Builder(c).setTitle("Voice reliability diagnostics").setView(panel).setPositiveButton("Close", null).show()
+    }
+
     override fun setupViews() {
         assistantResourcesManager = AssistantResourcesManager(requireContext())
         setupInitialVisibility()
         val screen = preferenceScreen
+        if (screen != null && findPreference<Preference>("voicefix_diagnostics") == null) {
+            screen.addPreference(Preference(requireContext()).apply {
+                key = "voicefix_diagnostics"
+                title = "Voice reliability diagnostics"
+                summary = "Listener, HFP watchdog, mute, hang-up, chimes · copy or export local history"
+                isPersistent = false
+                setOnPreferenceClickListener { showVoiceDiagnostics(); true }
+            })
+        }
         if (screen != null && findPreference<Preference>("voicefix_local_voice") == null) {
             screen.addPreference(Preference(requireContext()).apply {
                 key = "voicefix_local_voice"

@@ -31,7 +31,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     private val poll = object : Runnable {
         override fun run() {
             if (allowed == null) return
-            runCatching { sample() }.onFailure { Log.w(TAG, "Volume sample failed", it); resetRoute() }
+            runCatching { sample() }.onFailure { VoiceDiagnostics.w(context, TAG, "Volume sample failed", it); resetRoute() }
             if (allowed != null) handler.postDelayed(this, if (route != null) 50L else 150L)
         }
     }
@@ -39,10 +39,10 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     fun start(allowed: () -> Boolean, toggle: () -> Boolean) {
         stop()
         audio = runCatching { context.getSystemService(AudioManager::class.java) }
-            .onFailure { Log.w(TAG, "Mute monitor unavailable: AudioManager lookup failed", it) }
+            .onFailure { VoiceDiagnostics.w(context, TAG, "Mute monitor unavailable: AudioManager lookup failed", it) }
             .getOrNull()
         if (audio == null) {
-            Log.w(TAG, "Mute monitor unavailable; hang-up and media resume remain enabled")
+            VoiceDiagnostics.w(context, TAG, "Mute monitor unavailable; hang-up and media resume remain enabled")
             return
         }
         this.allowed = allowed
@@ -92,7 +92,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         val active = runCatching { headsetRoute() }.getOrNull()
         if (allowed?.invoke() != true || route == null || active != route ||
             now < armAt || now < suppressUntil) {
-            Log.d(TAG, "HFP speaker command ignored (route/arming/debounce)")
+            VoiceDiagnostics.d(context, TAG, "HFP speaker ignored: allowed=${allowed?.invoke() == true}, route=$route, active=$active, armRemaining=${(armAt-now).coerceAtLeast(0L)} ms, suppressRemaining=${(suppressUntil-now).coerceAtLeast(0L)} ms")
             return
         }
         if (suppressUntil != 0L) {
@@ -105,9 +105,9 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             restoreAttempts = 0
         }
         pendingSpeaker = true
-        Log.i(TAG, "HFP speaker command accepted; volume delta not required")
+        VoiceDiagnostics.i(context, TAG, "HFP speaker command accepted; volume delta not required")
         // Do not wait for the next poll or the gesture coalescing timer to restore gain.
-        runCatching { sample() }.onFailure { Log.w(TAG, "Immediate volume sample failed", it) }
+        runCatching { sample() }.onFailure { VoiceDiagnostics.w(context, TAG, "Immediate volume sample failed", it) }
     }
 
     private fun sample() {
@@ -121,6 +121,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             route = active
             baseline = current
             armAt = now + 1800L
+            VoiceDiagnostics.i(context, TAG, "Mute route armed after 1800 ms; route=$active levels=$current")
             return
         }
         if (now < armAt) { baseline = current; return }
@@ -136,7 +137,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             restoreAttempts = 0
             if (current != saved && exhausted) {
                 // If the OEM rejected repeated restores, adopt actual gain once; no phantom mute.
-                Log.w(TAG, "Volume restoration incomplete: wanted $saved, actual $current")
+                VoiceDiagnostics.w(context, TAG, "Volume restoration incomplete: wanted $saved, actual $current")
                 baseline = current
                 return
             }
@@ -153,11 +154,11 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         pendingAt = 0L
         pendingSpeaker = false
         suppressUntil = now + 900L
-        Log.i(TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $saved -> $current")
+        VoiceDiagnostics.i(context, TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $saved -> $current")
         // At a volume limit no restoration is needed and no fake volume change is made.
         if (allowed?.invoke() == true && headsetRoute() == active) {
             val sent = toggle?.invoke() == true
-            Log.i(TAG, "Voice mute action sent=$sent")
+            VoiceDiagnostics.i(context, TAG, "Voice mute action sent=$sent")
         }
     }
 
@@ -184,8 +185,8 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             if (sco != null && runCatching { a.getStreamVolume(SCO_STREAM) }.getOrNull() != sco) {
                 a.setStreamVolume(SCO_STREAM, sco, 0)
             }
-            Log.d(TAG, "Restored call volume to $saved")
-        }.onFailure { Log.w(TAG, "Call-volume restore failed", it) }
+            VoiceDiagnostics.d(context, TAG, "Restored call volume to $saved")
+        }.onFailure { VoiceDiagnostics.w(context, TAG, "Call-volume restore failed", it) }
     }
 
     private companion object {
