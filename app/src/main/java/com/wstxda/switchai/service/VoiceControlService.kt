@@ -149,7 +149,7 @@ class VoiceControlService : NotificationListenerService() {
         clearMuteFeedback()
         absence.begin(SystemClock.elapsedRealtime())
         missingVoiceChecks = 0
-        handler.postDelayed(checkRemoval, 400L)
+        handler.postDelayed(checkRemoval, 100L)
         VoiceDiagnostics.i(this, TAG, "Voice notification removed; checking for replacement")
     }
 
@@ -172,7 +172,7 @@ class VoiceControlService : NotificationListenerService() {
             if (active != null && active.isEmpty() && absence.confirmed(now, communicating, now - endRequestedAt in 0L..4000L)) {
                 finishVoice()
             } else {
-                handler.postDelayed(this, if (active?.isEmpty() == true) 400L else 1500L)
+                handler.postDelayed(this, if (active?.isEmpty() == true) 100L else 1500L)
             }
         }
     }
@@ -403,7 +403,7 @@ class VoiceControlService : NotificationListenerService() {
                     headsetSession = true
                     if (!announce || lastMuteAt >= 0L || muteRequest != null) return
                     if (routeSince == 0L) routeSince = now
-                    if (now - routeSince >= 850L) {
+                    if (now - routeSince >= 150L) {
                         volumeMonitor.suppressFeedbackEcho()
                         if (muteFeedback.playSession(opening = true)) return
                         VoiceDiagnostics.d(this@VoiceControlService, TAG, "Opening chime attempt failed")
@@ -556,7 +556,7 @@ class VoiceControlService : NotificationListenerService() {
         if (muteFeedback.isHeadsetActive()) headsetSession = true
         muteRequest = null
         voice = n // Also refresh the current action when confirmation came from polling.
-        VoiceDiagnostics.i(this@VoiceControlService, TAG, "ChatGPT confirmed microphone ${if (request.muted) "muted" else "unmuted"}")
+        VoiceDiagnostics.i(this@VoiceControlService, TAG, "ChatGPT confirmed microphone ${if (request.muted) "muted" else "unmuted"} after ${SystemClock.elapsedRealtime() - request.startedAt} ms")
         volumeMonitor.suppressFeedbackEcho()
         muteFeedback.play(request.muted)
     }
@@ -588,7 +588,7 @@ class VoiceControlService : NotificationListenerService() {
         lastMuteAt = now
         // Most versions repost the notification when the mic changes state.
         // Also look for an updated active notification in case the callback is delayed.
-        for (delayMs in listOf(200L, 500L, 1000L, 1800L)) handler.postDelayed({
+        for (delayMs in listOf(80L, 200L, 500L, 1000L, 1800L)) handler.postDelayed({
             if (muteRequest === request && voice?.key == request.key) {
                 freshVoice(request.key)?.let(::confirmMuteIfChanged)
             }

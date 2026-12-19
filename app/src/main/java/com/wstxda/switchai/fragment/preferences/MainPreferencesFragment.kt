@@ -152,6 +152,36 @@ class MainPreferencesFragment : BasePreferenceFragment() {
                 setOnPreferenceClickListener { showVoiceDiagnostics(); true }
             })
         }
+        if (screen != null && findPreference<Preference>("voicefix_chime_gain") == null) {
+            screen.addPreference(Preference(requireContext()).apply {
+                key = "voicefix_chime_gain"
+                title = "Voice sound volumes"
+                summary = "Independent private gain for opening, closing and mute tones"
+                isPersistent = false
+                setOnPreferenceClickListener {
+                    val c = requireContext()
+                    val prefs = c.getSharedPreferences("voicefix_chime_gain", Context.MODE_PRIVATE)
+                    val panel = android.widget.LinearLayout(c).apply {
+                        orientation = android.widget.LinearLayout.VERTICAL
+                        setPadding(32, 16, 32, 16)
+                    }
+                    val bars = listOf(Triple("open", "Opening", 70), Triple("close", "Closing", 100), Triple("mute", "Mute / unmute", 70)).map { (id, name, fallback) ->
+                        val label = android.widget.TextView(c).apply { text = name }
+                        panel.addView(label)
+                        val bar = android.widget.SeekBar(c).apply { max = 100; progress = prefs.getInt(id, fallback).coerceIn(0, 100) }
+                        panel.addView(bar)
+                        id to bar
+                    }
+                    AlertDialog.Builder(c).setTitle("Voice sound volumes").setView(panel)
+                        .setNegativeButton("Cancel", null).setPositiveButton("Save") { _, _ ->
+                            val editor = prefs.edit()
+                            bars.forEach { (id, bar) -> editor.putInt(id, bar.progress) }
+                            editor.apply()
+                        }.show()
+                    true
+                }
+            })
+        }
         if (screen != null && findPreference<Preference>("voicefix_local_voice") == null) {
             screen.addPreference(Preference(requireContext()).apply {
                 key = "voicefix_local_voice"

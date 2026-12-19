@@ -20,7 +20,7 @@ internal class HfpEvents(private val start: Long) {
             native && (line.contains("HF Upstream event:BTA_AG_AT_CHUP_EVT(") ||
                 line.contains("event = BTA_AG_AT_CHUP_EVT(")) -> HfpEvent.HANG_UP
             stack && hangUp.containsMatchIn(line) -> HfpEvent.HANG_UP
-            native && line.contains("HF Upstream event:") &&
+            native && (line.contains("HF Upstream event:") || line.contains("event = BTA_AG_")) &&
                 (line.contains("BTA_AG_SPK_EVT(") || line.contains("BTA_AG_AT_VGS_EVT(")) -> HfpEvent.SPEAKER
             stack && speaker.containsMatchIn(line) -> HfpEvent.SPEAKER
             else -> return null

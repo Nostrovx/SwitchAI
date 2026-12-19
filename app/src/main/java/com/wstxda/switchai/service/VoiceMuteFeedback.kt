@@ -62,7 +62,7 @@ internal class VoiceMuteFeedback(private val context: Context) {
             check(output.state == AudioTrack.STATE_INITIALIZED ||
                 output.state == AudioTrack.STATE_NO_STATIC_DATA)
             check(output.write(pcm, 0, pcm.size) == pcm.size)
-            output.setVolume(0.7f) // Private track gain, not the call stream volume.
+            output.setVolume(gain("mute", 70))
             output.play()
             handler.postDelayed({ if (track === output) stop() }, duration.toLong() + 150L)
             VoiceDiagnostics.i(context, "VoiceFixControls", "Playing ${if (muted) "mute double" else "unmute single"} confirmation tone")
@@ -103,7 +103,7 @@ internal class VoiceMuteFeedback(private val context: Context) {
                 if (note !in frequencies.indices || local >= noteMs) 0.toShort()
                 else {
                     val envelope = min(1.0, min(local / 8.0, (noteMs - local) / 8.0))
-                    (sin(2.0 * PI * frequencies[note] * local / 1000.0) * envelope * (if (opening) 9000.0 else 13500.0)).toInt().toShort()
+                    (sin(2.0 * PI * frequencies[note] * local / 1000.0) * envelope * (if (opening) 9000.0 else 27000.0)).toInt().toShort()
                 }
             }
             val output = AudioTrack.Builder()
@@ -119,9 +119,14 @@ internal class VoiceMuteFeedback(private val context: Context) {
             check(output.state == AudioTrack.STATE_INITIALIZED || output.state == AudioTrack.STATE_NO_STATIC_DATA)
             if (mediaDevice != null) check(output.setPreferredDevice(mediaDevice))
             check(output.write(pcm, 0, pcm.size) == pcm.size)
-            output.setVolume(0.7f)
+            output.setVolume(if (opening) gain("open", 70) else gain("close", 100))
             output.play()
             handler.postDelayed({ if (track === output) stop() }, duration.toLong() + 150L)
+            val stream = if (communication) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
+            VoiceDiagnostics.i(context, "VoiceFixControls", "Chime stream=$stream volume=${audio.getStreamVolume(stream)}/${audio.getStreamMaxVolume(stream)} preferred=${mediaDevice?.type}")
+            handler.postDelayed({
+                if (track === output) VoiceDiagnostics.i(context, "VoiceFixControls", "Chime routed device type=${output.routedDevice?.type}")
+            }, 100L)
             VoiceDiagnostics.i(context, "VoiceFixControls", "Playing Voice ${if (opening) "open" else "close"} chime via ${if (communication) "communication" else "Bluetooth media preference"}")
             true
         }.getOrElse {
@@ -130,6 +135,10 @@ internal class VoiceMuteFeedback(private val context: Context) {
             false
         }
     }
+
+    private fun gain(key: String, fallback: Int): Float = context
+        .getSharedPreferences("voicefix_chime_gain", Context.MODE_PRIVATE)
+        .getInt(key, fallback).coerceIn(0, 100) / 100f
 
     fun stop() {
         handler.removeCallbacksAndMessages(null)
