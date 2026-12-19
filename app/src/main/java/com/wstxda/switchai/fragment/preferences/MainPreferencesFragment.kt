@@ -174,7 +174,7 @@ class MainPreferencesFragment : BasePreferenceFragment() {
                     val c = requireContext()
                     val enabled = ChatGptHealthPrefs.enabled(c)
                     AlertDialog.Builder(c).setTitle("ChatGPT automatic restart")
-                        .setMessage(ChatGptHealthPrefs.summary(c) + "\n\nChecks periodically (every 5 minutes), only while Voice is inactive. Never blocks earbud launch. Recycles only cached ChatGPT processes at 80% of the estimated Java heap limit; 30-minute cooldown.")
+                        .setMessage(ChatGptHealthPrefs.summary(c) + "\n\nOptional. Checks every 5 minutes while Voice is inactive and audio is idle. Leave disabled if background conversations are interrupted. Never blocks earbud launch. Recycles only cached ChatGPT processes at 80% of the estimated Java heap limit; 30-minute cooldown.")
                         .setPositiveButton(if (enabled) "Disable" else "Enable") { _, _ ->
                             ChatGptHealthPrefs.setEnabled(c, !enabled)
                             summary = ChatGptHealthPrefs.summary(c)

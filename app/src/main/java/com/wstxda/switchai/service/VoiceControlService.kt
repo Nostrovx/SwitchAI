@@ -38,6 +38,7 @@ class VoiceControlService : NotificationListenerService() {
     private val health = ChatGptHealthMonitor(this)
     private var healthScope: CoroutineScope? = null
     private var launchGraceUntil = 0L
+    private val absence = VoiceAbsence()
     private var lastPlaying: MediaController? = null
     private var lastPlayingAt = 0L
     private var lastPauseAt = -10000L
@@ -45,7 +46,7 @@ class VoiceControlService : NotificationListenerService() {
     private data class MuteRequest(val key: String, val muted: Boolean, val startedAt: Long)
     private var muteRequest: MuteRequest? = null
     private val muteFeedback = VoiceMuteFeedback(this)
-    private var sessionSoundGeneration = 0L
+    private var sessionGeneration = 0L
     private var headsetSession = false
     private var pendingScreenOff = false
     private var restoreScreenOff = false
@@ -61,6 +62,11 @@ class VoiceControlService : NotificationListenerService() {
 
     private fun isVoice(n: StatusBarNotification): Boolean =
         n.packageName == CHATGPT && n.notification.channelId == CHANNEL
+
+    private fun deferHealthCheck() {
+        // Let Android settle after a launch, listener rebind or loss of the Voice notification.
+        launchGraceUntil = SystemClock.elapsedRealtime() + 60000L
+    }
 
     private fun noVoiceForHealth(): Boolean = connected === this && !hasVoice() && runCatching {
         activeNotifications.none(::isVoice) && getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_NORMAL
@@ -92,7 +98,7 @@ class VoiceControlService : NotificationListenerService() {
     }
 
     private fun pauseVoiceMedia() {
-        if (!hasVoice()) return
+        if (!hasVoice() || absence.pending) return
         val target = restoreMedia ?: return
         val match = players().firstOrNull { it.sessionToken == target.sessionToken } ?: return
         val state = match.playbackState ?: return
@@ -116,6 +122,7 @@ class VoiceControlService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         connected = this
+        deferHealthCheck()
         handler.removeCallbacks(rebindListener)
         rebindAttempts = 0
         handler.removeCallbacks(reliabilityTick)
@@ -125,27 +132,58 @@ class VoiceControlService : NotificationListenerService() {
             .getOrNull()?.let { acceptVoice(it, announceStart = false) }
         stopHealthAndMedia()
         healthScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        runCatching { health.ensureBound() }
-        handler.postDelayed(healthTick, 5000L)
+        if (!hasVoice()) runCatching { health.ensureBound() }
+        handler.postDelayed(healthTick, 60000L)
         handler.post(mediaTick)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if (isVoice(sbn)) acceptVoice(sbn)
+        if (connected === this && isVoice(sbn)) acceptVoice(sbn)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
-        if (voice?.key != sbn.key) return
-        val replacement = runCatching { activeNotifications.filter { it.key != sbn.key && isVoice(it) }.singleOrNull() }.getOrNull()
-        if (replacement != null) {
-            acceptVoice(replacement, announceStart = false)
-            return
+        if (connected !== this || !isVoice(sbn) || voice?.key != sbn.key || absence.pending) return
+        // The app can remove and repost a notification while moving into the background.
+        // Invalidate queued actions immediately, but keep the media and screen snapshots.
+        ++sessionGeneration
+        clearMuteFeedback()
+        absence.begin(SystemClock.elapsedRealtime())
+        missingVoiceChecks = 0
+        handler.postDelayed(checkRemoval, 400L)
+        VoiceDiagnostics.i(this, TAG, "Voice notification removed; checking for replacement")
+    }
+
+    private fun cancelRemoval() {
+        handler.removeCallbacks(checkRemoval)
+        absence.cancel()
+    }
+
+    private val checkRemoval = object : Runnable {
+        override fun run() {
+            if (connected !== this@VoiceControlService || !absence.pending || !hasVoice()) return
+            val active = runCatching { activeNotifications.filter(::isVoice) }.getOrNull()
+            if (active?.size == 1) {
+                acceptVoice(active.single(), announceStart = false)
+                return
+            }
+            // An unavailable or ambiguous snapshot cannot establish that Voice ended.
+            val now = SystemClock.elapsedRealtime()
+            val communicating = getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_COMMUNICATION
+            if (active != null && active.isEmpty() && absence.confirmed(now, communicating, now - endRequestedAt in 0L..4000L)) {
+                finishVoice()
+            } else {
+                handler.postDelayed(this, if (active?.isEmpty() == true) 400L else 1500L)
+            }
         }
+    }
+
+    private fun finishVoice() {
+        cancelRemoval()
         missingVoiceChecks = 0
         voice = null
         endRequestedAt = -10000L
         lastActionSignature = ""
-        ++sessionSoundGeneration
+        ++sessionGeneration
         clearMuteFeedback()
         volumeMonitor.stop()
         // Attempt the close chime before the existing 900 ms media-resume delay.
@@ -158,7 +196,8 @@ class VoiceControlService : NotificationListenerService() {
         headsetSession = false
         hfpMonitor.stop()
         lastPlaying = null
-        launchGraceUntil = SystemClock.elapsedRealtime() + 10000L
+        deferHealthCheck()
+        runCatching { health.ensureBound() }
         VoiceDiagnostics.i(this@VoiceControlService, TAG, "Voice ended; HFP monitor released")
         if (!resumeHeld) scheduleResume()
         scheduleScreenRestore()
@@ -167,6 +206,7 @@ class VoiceControlService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         VoiceDiagnostics.w(this@VoiceControlService, TAG, "Notification listener disconnected")
         handler.removeCallbacks(reliabilityTick)
+        cancelRemoval()
         if (connected === this) connected = null
         voice = null
         pendingMedia = null
@@ -178,7 +218,7 @@ class VoiceControlService : NotificationListenerService() {
         resumeHeld = false
         restoreGeneration++
         stopHealthAndMedia()
-        ++sessionSoundGeneration
+        ++sessionGeneration
         headsetSession = false
         clearMuteFeedback()
         volumeMonitor.stop()
@@ -190,13 +230,14 @@ class VoiceControlService : NotificationListenerService() {
 
     override fun onDestroy() {
         VoiceDiagnostics.i(this@VoiceControlService, TAG, "Notification listener destroyed")
+        cancelRemoval()
         if (connected === this) connected = null
         handler.removeCallbacksAndMessages(null)
         ++screenGeneration
         restoreScreenOff = false
         pendingScreenOff = false
         stopHealthAndMedia()
-        ++sessionSoundGeneration
+        ++sessionGeneration
         headsetSession = false
         clearMuteFeedback()
         volumeMonitor.stop()
@@ -205,18 +246,23 @@ class VoiceControlService : NotificationListenerService() {
     }
 
     private fun acceptVoice(n: StatusBarNotification, announceStart: Boolean = true) {
+        if (absence.pending) {
+            hfpMonitor.discardEarlierEvents()
+            cancelRemoval()
+            VoiceDiagnostics.i(this, TAG, "Voice notification recovered; keeping session")
+        }
         val previousKey = voice?.key
         val fresh = previousKey == null
         voice = n
         missingVoiceChecks = 0
         if (!fresh && previousKey != n.key) {
-            VoiceDiagnostics.w(this@VoiceControlService, TAG, "Voice notification replaced; rebinding gestures")
-            ++sessionSoundGeneration
+            VoiceDiagnostics.w(this@VoiceControlService, TAG, "Voice notification replaced; refreshing controls")
+            ++sessionGeneration
             endRequestedAt = -10000L
             clearMuteFeedback()
             lastMuteAt = -10000L
             startVolume(n.key)
-            startHfp(n.key)
+            hfpMonitor.discardEarlierEvents()
         }
         confirmMuteIfChanged(n)
         val signature = n.notification.actions.orEmpty().joinToString(" | ") {
@@ -228,6 +274,8 @@ class VoiceControlService : NotificationListenerService() {
             lastActionSignature = signature
         }
         if (fresh) {
+            // Cancel a health check already in flight when Voice takes the foreground.
+            runCatching { health.stop() }
             endRequestedAt = -10000L
             restoreGeneration++
             val now = SystemClock.elapsedRealtime()
@@ -261,40 +309,40 @@ class VoiceControlService : NotificationListenerService() {
             }, delayMs)
             lastMuteAt = -10000L
             startVolume(voiceKey)
-            startHfp(voiceKey)
+            startHfp()
             startSessionFeedback(voiceKey, announceStart)
         }
     }
 
     private fun startVolume(voiceKey: String) {
-    // Mute is optional; a failure must never prevent the HFP hang-up monitor.
-    runCatching {
-        volumeMonitor.start(
-            allowed = { voice?.key == voiceKey && SystemClock.elapsedRealtime() - endRequestedAt >= 1800L },
-            toggle = { toggleMute() }
-        )
-    }.onFailure {
-        VoiceDiagnostics.w(this@VoiceControlService, TAG, "Mute monitor start failed; keeping hang-up available", it)
-        volumeMonitor.stop()
-    }
-    }
-    private var lastHfpAttempt = -10000L
-    private fun startHfp(voiceKey: String) {
-        lastHfpAttempt = SystemClock.elapsedRealtime()
-    hfpMonitor.start(onSpeakerVolume = {
-        runCatching { volumeMonitor.speakerEvent() }
-            .onFailure { VoiceDiagnostics.w(this@VoiceControlService, TAG, "Mute gesture failed", it) }
-    }) {
-        if (voice?.key != voiceKey) return@start
-        // Do not interfere with ordinary cellular calls.
-        if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) {
-            VoiceDiagnostics.i(this@VoiceControlService, TAG, "HFP hang-up ignored: telephone call active")
-            return@start
+        // Mute is optional. Hang-up must still work if no volume route is available.
+        runCatching {
+            volumeMonitor.start(
+                allowed = {
+                    connected === this && voice?.key == voiceKey && !absence.pending &&
+                        SystemClock.elapsedRealtime() - endRequestedAt >= 1800L
+                },
+                toggle = ::toggleMute
+            )
+        }.onFailure {
+            VoiceDiagnostics.w(this, TAG, "Mute monitor start failed; keeping hang-up available", it)
+            volumeMonitor.stop()
         }
-        VoiceDiagnostics.i(this@VoiceControlService, TAG, "HFP hang-up received; requesting ChatGPT Hang Up")
-        endVoice()
     }
+
+    private var lastHfpAttempt = -10000L
+    private fun startHfp() {
+        lastHfpAttempt = SystemClock.elapsedRealtime()
+        hfpMonitor.start(onSpeakerVolume = {
+            runCatching { volumeMonitor.speakerEvent() }
+                .onFailure { VoiceDiagnostics.w(this, TAG, "Mute gesture failed", it) }
+        }) {
+            if (connected !== this || !hasVoice()) return@start
+            VoiceDiagnostics.i(this, TAG, "HFP hang-up received; requesting ChatGPT Hang Up")
+            endVoice()
+        }
     }
+
     internal fun hfpStatus(): String = hfpMonitor.status()
     private var missingVoiceChecks = 0
     private val reliabilityTick = object : Runnable {
@@ -305,7 +353,9 @@ class VoiceControlService : NotificationListenerService() {
             if (active != null) {
                 val tracked = voice
                 val exact = active.firstOrNull { it.key == tracked?.key }
-                if (exact != null) {
+                if (exact != null && absence.pending) {
+                    acceptVoice(exact, announceStart = false)
+                } else if (exact != null) {
                     missingVoiceChecks = 0
                     voice = exact
                     confirmMuteIfChanged(exact)
@@ -313,18 +363,17 @@ class VoiceControlService : NotificationListenerService() {
                     missingVoiceChecks = 0
                     VoiceDiagnostics.i(this@VoiceControlService, TAG, "Watchdog reconciled Voice notification")
                     acceptVoice(active.single(), announceStart = false)
-                } else if (tracked != null && active.isEmpty() && ++missingVoiceChecks >= 2) {
+                } else if (tracked != null && !absence.pending && active.isEmpty() && ++missingVoiceChecks >= 2) {
                     missingVoiceChecks = 0
                     VoiceDiagnostics.w(this@VoiceControlService, TAG, "Watchdog confirmed Voice notification absent")
                     onNotificationRemoved(tracked)
                 }
             }
-            val key = voice?.key
-            if (key != null && !hfpMonitor.healthy() && SystemClock.elapsedRealtime() - lastHfpAttempt >= 10000L) {
+            if (hasVoice() && !absence.pending && !hfpMonitor.healthy() && SystemClock.elapsedRealtime() - lastHfpAttempt >= 10000L) {
                 VoiceDiagnostics.w(this@VoiceControlService, TAG, "HFP watchdog: ${hfpMonitor.status()}; restarting monitor")
-                startHfp(key)
+                startHfp()
             }
-            handler.postDelayed(this, 5000L)
+            handler.postDelayed(this, if (hasVoice()) 2000L else 5000L)
         }
     }
     private var rebindAttempts = 0
@@ -340,14 +389,14 @@ class VoiceControlService : NotificationListenerService() {
     }
 
     private fun startSessionFeedback(voiceKey: String, announce: Boolean) {
-        val token = ++sessionSoundGeneration
+        val token = ++sessionGeneration
         headsetSession = false
         muteFeedback.stop()
         handler.post(object : Runnable {
             private val deadline = SystemClock.elapsedRealtime() + 6500L
             private var routeSince = 0L
             override fun run() {
-                if (connected !== this@VoiceControlService || sessionSoundGeneration != token ||
+                if (connected !== this@VoiceControlService || sessionGeneration != token ||
                     voice?.key != voiceKey || endRequestedAt >= 0L) return
                 val now = SystemClock.elapsedRealtime()
                 if (muteFeedback.isHeadsetActive()) {
@@ -388,7 +437,8 @@ class VoiceControlService : NotificationListenerService() {
         pendingScreenOff = screenWasOff
         restoreScreenOff = false
         VoiceDiagnostics.i(this@VoiceControlService, TAG, "Screen initially off=$screenWasOff")
-        launchGraceUntil = pendingAt + 30000L
+        deferHealthCheck()
+        runCatching { health.stop() }
         pendingMedia = players().firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
         VoiceDiagnostics.i(this@VoiceControlService, TAG, "Before Voice: playing=${pendingMedia?.packageName ?: "none"}")
     }
@@ -485,13 +535,11 @@ class VoiceControlService : NotificationListenerService() {
     }.getOrElse { VoiceDiagnostics.w(this@VoiceControlService, TAG, "Voice action failed", it); false }
 
     private fun muteAction(n: StatusBarNotification): Notification.Action? =
-        n.notification.actions.orEmpty().singleOrNull {
-            actionText(it) in setOf("mute", "unmute", "mute microphone", "unmute microphone", "mute mic", "unmute mic")
-        }
+        n.notification.actions.orEmpty().singleOrNull { muteTarget(it.title, semantic(it)) != null }
 
-    // The action says what the NEXT tap will do: "Unmute" means currently muted.
+    // The action says what the NEXT tap will do. Unmute means currently muted.
     private fun reportedMuted(n: StatusBarNotification): Boolean? =
-        muteAction(n)?.let { actionText(it).startsWith("unmute") }
+        muteAction(n)?.let { muteTarget(it.title, semantic(it))?.not() }
 
     private fun clearMuteFeedback() {
         muteRequest = null
@@ -513,23 +561,24 @@ class VoiceControlService : NotificationListenerService() {
         muteFeedback.play(request.muted)
     }
 
-    private fun toggleMute(): Boolean {
+    private fun toggleMute(explicit: Boolean): Boolean {
         val now = SystemClock.elapsedRealtime()
-        if (!hasVoice() || now - lastMuteAt < 850L || now - endRequestedAt < 1800L) {
-            VoiceDiagnostics.d(this@VoiceControlService, TAG, "Mute rejected: no Voice or debounce")
-            return false
-        }
-        if (muteRequest != null) {
-            VoiceDiagnostics.d(this@VoiceControlService, TAG, "Mute rejected: previous request pending")
-            return false
-        }
+        if (absence.pending || now - endRequestedAt < 1800L) return false
         val key = voice?.key ?: return false
         val notification = freshVoice(key) ?: return false
         voice = notification
-        val mute = muteAction(notification) ?: run {
-            VoiceDiagnostics.w(this@VoiceControlService, TAG, "No unambiguous native mute action"); return false
+        // The notification may already have changed before its posted callback arrives.
+        confirmMuteIfChanged(notification)
+        if (!canRequestMute(explicit, now - lastMuteAt, muteRequest != null)) {
+            VoiceDiagnostics.d(this, TAG, "Mute rejected: debounce or awaiting confirmation")
+            return false
         }
-        val request = MuteRequest(notification.key, !actionText(mute).startsWith("unmute"), now)
+        val mute = muteAction(notification) ?: run {
+            VoiceDiagnostics.w(this, TAG, "No unambiguous native mute action")
+            return false
+        }
+        val target = muteTarget(mute.title, semantic(mute)) ?: return false
+        val request = MuteRequest(notification.key, target, now)
         muteRequest = request
         VoiceDiagnostics.i(this@VoiceControlService, TAG, "Requesting microphone muted=${request.muted}")
         if (!sendAction(mute)) {
@@ -541,8 +590,7 @@ class VoiceControlService : NotificationListenerService() {
         // Also look for an updated active notification in case the callback is delayed.
         for (delayMs in listOf(200L, 500L, 1000L, 1800L)) handler.postDelayed({
             if (muteRequest === request && voice?.key == request.key) {
-                runCatching { activeNotifications.firstOrNull { it.key == request.key } }
-                    .getOrNull()?.let(::confirmMuteIfChanged)
+                freshVoice(request.key)?.let(::confirmMuteIfChanged)
             }
         }, delayMs)
         handler.postDelayed({
@@ -555,7 +603,7 @@ class VoiceControlService : NotificationListenerService() {
     }
 
     private fun freshVoice(key: String): StatusBarNotification? = runCatching {
-        activeNotifications.firstOrNull { it.key == key && isVoice(it) }
+        activeNotifications.singleOrNull(::isVoice)?.takeIf { it.key == key }
     }.onFailure {
         VoiceDiagnostics.w(this@VoiceControlService, TAG, "Active Voice notification lookup failed", it)
     }.getOrNull()
@@ -565,44 +613,59 @@ class VoiceControlService : NotificationListenerService() {
         t == "end" || t == "end call" || t == "hang up" || t == "hangup" ||
             t == "disconnect" || t == "stop" || t == "close" || t == "end session" ||
             t == "end voice chat" || t == "end voice mode" ||
-            semantic(it) == Notification.Action.SEMANTIC_ACTION_STOP ||
+            (Build.VERSION.SDK_INT >= 37 && semantic(it) == Notification.Action.SEMANTIC_ACTION_STOP) ||
             t.startsWith("end conversation") || t.startsWith("end voice") ||
             t.startsWith("stop voice") || t.startsWith("leave voice")
     }
 
+    private var lastHangUp: HangUpAttempt? = null
+
+    private fun eligible(request: HangUpAttempt): Boolean =
+        connected === this && !absence.pending && lastHangUp === request &&
+            request.current(voice?.key, sessionGeneration, SystemClock.elapsedRealtime()) &&
+            getSystemService(AudioManager::class.java)?.mode != AudioManager.MODE_IN_CALL
+
     fun endVoice(): Boolean {
         val now = SystemClock.elapsedRealtime()
-        if (now - endRequestedAt < 4000L) return false
-        if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) return false
         val key = voice?.key ?: return false
-        val notification = freshVoice(key) ?: run {
-            VoiceDiagnostics.w(this@VoiceControlService, TAG, "Hang-up: active notification unavailable; not guessing")
+        if (connected !== this || absence.pending || now - endRequestedAt < 2000L) return false
+        if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) return false
+        val request = HangUpAttempt(key, sessionGeneration, now)
+        lastHangUp = request
+        if (sendEnd(request)) return true
+
+        // A notification update may temporarily omit actions or cancel the old PendingIntent.
+        // Re-read once, never replay the old intent or carry a tap into another session.
+        handler.postDelayed({
+            if (eligible(request) && SystemClock.elapsedRealtime() - now <= 1000L) sendEnd(request)
+        }, 350L)
+        return false
+    }
+
+    private fun sendEnd(request: HangUpAttempt): Boolean {
+        val notification = freshVoice(request.key)
+        val end = notification?.let(::endAction)
+        if (end == null || !sendAction(end)) {
+            VoiceDiagnostics.w(this, TAG, "Hang-up unavailable or send failed")
             return false
         }
         voice = notification
-        val end = endAction(notification) ?: run {
-            VoiceDiagnostics.w(this@VoiceControlService, TAG, "No unambiguous end action; not guessing")
-            return false
-        }
-        endRequestedAt = now
-        val session = sessionSoundGeneration
+        endRequestedAt = SystemClock.elapsedRealtime()
         clearMuteFeedback()
-        val sent = sendAction(end)
-        VoiceDiagnostics.i(this@VoiceControlService, TAG, "Hang-up initial send=$sent")
+        VoiceDiagnostics.i(this, TAG, "Hang-up sent")
         handler.postDelayed({
-            if (connected !== this || voice?.key != key || sessionSoundGeneration != session || endRequestedAt != now) return@postDelayed
-            if (getSystemService(AudioManager::class.java)?.mode == AudioManager.MODE_IN_CALL) return@postDelayed
-            val current = freshVoice(key) ?: return@postDelayed
+            if (!eligible(request)) return@postDelayed
+            val current = freshVoice(request.key) ?: return@postDelayed
             val action = endAction(current) ?: return@postDelayed
             voice = current
-            val retried = sendAction(action)
-            VoiceDiagnostics.i(this@VoiceControlService, TAG, "Hang-up retry send=$retried")
+            VoiceDiagnostics.i(this, TAG, "Hang-up retry send=${sendAction(action)}")
             handler.postDelayed({
-                if (connected === this && voice?.key == key && sessionSoundGeneration == session && freshVoice(key) != null) {
-                    VoiceDiagnostics.w(this@VoiceControlService, TAG, "Hang-up still unconfirmed after retry")
+                if (connected === this && lastHangUp === request && sessionGeneration == request.generation &&
+                    voice?.key == request.key && freshVoice(request.key) != null) {
+                    VoiceDiagnostics.w(this, TAG, "Hang-up still unconfirmed after retry")
                 }
             }, 2000L)
         }, 1800L)
-        return sent
+        return true
     }
 }

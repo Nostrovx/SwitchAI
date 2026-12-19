@@ -8,7 +8,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import rikka.shizuku.Shizuku
 
 /** Own a shell log monitor only for the lifetime of an actual ChatGPT Voice notification. */
@@ -20,6 +19,9 @@ internal class VoiceHfpMonitor(private val context: Context) {
     private var startedElapsed = 0L
     private var heartbeatElapsed = 0L
     private var ready = false
+    private var acceptFrom = 0L
+
+    fun discardEarlierEvents() { acceptFrom = System.currentTimeMillis() }
 
     fun healthy(): Boolean {
         if (binding == null) return false
@@ -46,14 +48,15 @@ internal class VoiceHfpMonitor(private val context: Context) {
         val token = ++generation
         startedElapsed = SystemClock.elapsedRealtime()
         VoiceDiagnostics.i(context, TAG, "HFP monitor binding")
-        val startedAt = System.currentTimeMillis()
+        discardEarlierEvents()
         val args = Shizuku.UserServiceArgs(ComponentName(context, VoiceHfpShellService::class.java))
-            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(4)
+            .daemon(false).processNameSuffix("voice_hfp").tag("voicefix_hfp_v24").version(5)
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) {
                 if (generation != token || binding !== this) return
                 val callback = object : IVoiceHfpCallback.Stub() {
                     override fun onReady(ok: Boolean) {
+                        val received = SystemClock.elapsedRealtime()
                         handler.post {
                             if (generation != token) return@post
                             if (!ok) {
@@ -62,15 +65,16 @@ internal class VoiceHfpMonitor(private val context: Context) {
                             } else {
                                 if (!ready) VoiceDiagnostics.i(context, TAG, "HFP shell monitor ready=true")
                                 ready = true
-                                heartbeatElapsed = SystemClock.elapsedRealtime()
+                                heartbeatElapsed = received
                             }
                         }
                     }
                     override fun onHangUp(eventTimeMs: Long) {
                         handler.post {
                             if (generation != token || binding == null) return@post
-                            val age = System.currentTimeMillis() - eventTimeMs
-                            if (eventTimeMs < startedAt || age !in 0L..3000L) {
+                            val now = System.currentTimeMillis()
+                            val age = now - eventTimeMs
+                            if (!HfpEvent.HANG_UP.fresh(eventTimeMs, acceptFrom, now)) {
                                 VoiceDiagnostics.d(context, TAG, "HFP hang-up rejected: stale event age=$age")
                                 return@post
                             }
@@ -81,8 +85,9 @@ internal class VoiceHfpMonitor(private val context: Context) {
                     override fun onSpeakerVolume(eventTimeMs: Long) {
                         handler.post {
                             if (generation != token || binding == null) return@post
-                            val age = System.currentTimeMillis() - eventTimeMs
-                            if (eventTimeMs < startedAt || age !in 0L..3000L) {
+                            val now = System.currentTimeMillis()
+                            val age = now - eventTimeMs
+                            if (!HfpEvent.SPEAKER.fresh(eventTimeMs, acceptFrom, now)) {
                                 VoiceDiagnostics.d(context, TAG, "HFP speaker event rejected: stale event age=$age")
                                 return@post
                             }

@@ -19,7 +19,7 @@ import java.util.Date
 
 internal object ChatGptHealthPrefs {
     private fun prefs(c: Context) = c.getSharedPreferences("voicefix_chatgpt_health", Context.MODE_PRIVATE)
-    fun enabled(c: Context) = prefs(c).getBoolean("enabled", true)
+    fun enabled(c: Context) = prefs(c).getBoolean("enabled", false)
     fun setEnabled(c: Context, value: Boolean) { prefs(c).edit().putBoolean("enabled", value).apply() }
     fun cooling(c: Context): Boolean {
         val age = System.currentTimeMillis() - prefs(c).getLong("lastAttempt", 0L)

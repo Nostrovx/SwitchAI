@@ -1,5 +1,6 @@
 [versions]
 agp = "9.4.1"
+junit = "4.13.2"
 activity = "1.13.0"
 fragment = "1.9.1"
 #noinspection GradleDependency
@@ -16,6 +17,7 @@ markdown = "4.6.2"
 shizuku = "13.1.5"
 
 [libraries]
+junit = { module = "junit:junit", version.ref = "junit" }
 kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlinReflect"}
 androidx-activity = { module = "androidx.activity:activity", version.ref = "activity" }
 androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "fragment" }

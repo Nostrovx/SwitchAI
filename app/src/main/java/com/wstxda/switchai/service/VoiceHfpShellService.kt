@@ -1,6 +1,7 @@
 package com.wstxda.switchai.service
 
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.Keep
 import kotlin.system.exitProcess
@@ -33,55 +34,35 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
             try {
                 // -T 1 follows live events; reject any buffered event from before start.
                 val running = ProcessBuilder("/system/bin/logcat", "-b", "main", "-b", "system", "-v", "epoch",
-                    "-T", "1", "-s", "bt_btif_hf:V", "oplus_btif_hf:V", "HeadsetStateMachine:V", "*:S").redirectErrorStream(true).start()
+                    "-T", "1", "-s", "bt_btif_hf:V", "oplus_btif_hf:V", "HeadsetStateMachine:V", "VoiceFixProbe:I", "*:S").redirectErrorStream(true).start()
                 child = running
                 synchronized(this) {
                     if (generation != token) { running.destroy(); return@Thread }
                     process = running
                 }
-                callback.onReady(true)
+                val probe = HfpProbe(SystemClock.elapsedRealtimeNanos())
+                val events = HfpEvents(startedAt)
                 heartbeat = Thread({
                     try {
                         while (!Thread.currentThread().isInterrupted) {
-                            Thread.sleep(2000L)
                             val alive = synchronized(this) { generation == token && process === running && running.isAlive }
                             if (!alive) break
-                            callback.onReady(true)
+                            Log.i("VoiceFixProbe", probe.message(SystemClock.elapsedRealtime()))
+                            Thread.sleep(2000L)
                         }
                     } catch (_: Exception) { /* Worker exit or dead callback. */ }
                 }, "voicefix-hfp-heartbeat").apply { isDaemon = true; start() }
-                var lastEvent = 0L
-                var lastSpeaker = 0L
                 running.inputStream.bufferedReader().use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
-                        // Preserve the original canonical hang-up path. For speaker gain,
-                        // accept the OEM duplicate or Android's incoming stack event too.
-                        val canonical = line.contains(" bt_btif_hf:")
-                        val oplus = line.contains(" oplus_btif_hf:")
-                        val hangUp = (canonical && line.contains("HF Upstream event:BTA_AG_AT_CHUP_EVT(")) ||
-                            (oplus && line.contains("event = BTA_AG_AT_CHUP_EVT("))
-                        val nativeSpeaker = (canonical || oplus) && line.contains("HF Upstream event:") && (
-                            line.contains("BTA_AG_SPK_EVT(") || line.contains("BTA_AG_AT_VGS_EVT("))
-                        val stackSpeaker = line.contains(" HeadsetStateMachine:") &&
-                            line.contains("STACK_EVENT:") && SPEAKER_STACK_EVENT.containsMatchIn(line)
-                        val speaker = nativeSpeaker || stackSpeaker
-                        if (!hangUp && !speaker) continue
-                        val stamp = line.trimStart().substringBefore(' ').toDoubleOrNull() ?: continue
-                        val eventMs = (stamp * 1000).toLong()
-                        val age = System.currentTimeMillis() - eventMs
-                        if (eventMs < startedAt || age !in 0L..3000L) continue
-                        if (hangUp) {
-                            if (eventMs - lastEvent < 1000L) continue
-                            lastEvent = eventMs
-                            callback.onHangUp(eventMs)
-                        } else {
-                            // Native, Oplus and Java logs can describe the same command.
-                            // The app-side suppression window also covers delayed volume echoes.
-                            if (eventMs - lastSpeaker < 500L) continue
-                            lastSpeaker = eventMs
-                            Log.i("VoiceFixHfp", "Incoming speaker command: ${if (stackSpeaker) "stack" else if (oplus) "oplus" else "native"}")
-                            callback.onSpeakerVolume(eventMs)
+                        if (probe.received(line, SystemClock.elapsedRealtime())) {
+                            callback.onReady(true)
+                            continue
+                        }
+                        val (event, time) = events.read(line, System.currentTimeMillis()) ?: continue
+                        when (event) {
+                            HfpEvent.HANG_UP -> callback.onHangUp(time)
+                            HfpEvent.SPEAKER -> callback.onSpeakerVolume(time)
                         }
                     }
                 }
@@ -110,11 +91,6 @@ class VoiceHfpShellService : IVoiceHfpMonitor.Stub() {
         if (binder != null && recipient != null) runCatching { binder.unlinkToDeath(recipient, 0) }
         callbackBinder = null
         death = null
-    }
-
-    private companion object {
-        // AOSP speaker volume type is 0; microphone gain (1) is NOT a mute gesture.
-        private val SPEAKER_STACK_EVENT = Regex("""EVENT_TYPE_VOLUME_CHANGED(?:\[\d+\])?,\s*valInt=0(?:,|\s|$)""")
     }
 
     override fun destroy() {

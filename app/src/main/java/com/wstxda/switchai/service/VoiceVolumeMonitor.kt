@@ -8,7 +8,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 
 /** Session-scoped volume-to-mute adapter; never changes the global microphone state. */
 internal class VoiceVolumeMonitor(private val context: Context) {
@@ -17,13 +16,10 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     private var audio: AudioManager? = null
     private val handler = Handler(Looper.getMainLooper())
     private var allowed: (() -> Boolean)? = null
-    private var toggle: (() -> Boolean)? = null
+    private var toggle: ((Boolean) -> Boolean)? = null
     private var route: Int? = null
     private var baseline: Levels? = null
-    private var armAt = 0L
-    private var pendingAt = 0L
-    private var pendingSpeaker = false
-    private var suppressUntil = 0L
+    private val gestures = MuteGestures()
     private var restoreAttempts = 0
     private var lastRestoreAt = -10000L
     private data class Levels(val call: Int, val sco: Int?)
@@ -36,7 +32,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
         }
     }
 
-    fun start(allowed: () -> Boolean, toggle: () -> Boolean) {
+    fun start(allowed: () -> Boolean, toggle: (Boolean) -> Boolean) {
         stop()
         audio = runCatching { context.getSystemService(AudioManager::class.java) }
             .onFailure { VoiceDiagnostics.w(context, TAG, "Mute monitor unavailable: AudioManager lookup failed", it) }
@@ -61,10 +57,7 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     private fun resetRoute() {
         route = null
         baseline = null
-        armAt = 0L
-        pendingAt = 0L
-        pendingSpeaker = false
-        suppressUntil = 0L
+        gestures.reset(SystemClock.elapsedRealtime())
         restoreAttempts = 0
     }
 
@@ -90,21 +83,11 @@ internal class VoiceVolumeMonitor(private val context: Context) {
     fun speakerEvent() {
         val now = SystemClock.elapsedRealtime()
         val active = runCatching { headsetRoute() }.getOrNull()
-        if (allowed?.invoke() != true || route == null || active != route ||
-            now < armAt || now < suppressUntil) {
-            VoiceDiagnostics.d(context, TAG, "HFP speaker ignored: allowed=${allowed?.invoke() == true}, route=$route, active=$active, armRemaining=${(armAt-now).coerceAtLeast(0L)} ms, suppressRemaining=${(suppressUntil-now).coerceAtLeast(0L)} ms")
+        if (allowed?.invoke() != true || route == null || active != route || !gestures.speaker(now)) {
+            VoiceDiagnostics.d(context, TAG, "HFP speaker ignored: route=$route active=$active or gesture guard")
             return
         }
-        if (suppressUntil != 0L) {
-            // A fresh raw event identifies a new gesture; keep the pre-gesture gain.
-            suppressUntil = 0L
-            restoreAttempts = 0
-        }
-        if (pendingAt == 0L) {
-            pendingAt = now
-            restoreAttempts = 0
-        }
-        pendingSpeaker = true
+        restoreAttempts = 0
         VoiceDiagnostics.i(context, TAG, "HFP speaker command accepted; volume delta not required")
         // Do not wait for the next poll or the gesture coalescing timer to restore gain.
         runCatching { sample() }.onFailure { VoiceDiagnostics.w(context, TAG, "Immediate volume sample failed", it) }
@@ -120,55 +103,34 @@ internal class VoiceVolumeMonitor(private val context: Context) {
             resetRoute()
             route = active
             baseline = current
-            armAt = now + 1800L
-            VoiceDiagnostics.i(context, TAG, "Mute route armed after 1800 ms; route=$active levels=$current")
+            VoiceDiagnostics.i(context, TAG, "Mute route changed: route=$active levels=$current")
             return
         }
-        if (now < armAt) { baseline = current; return }
+        if (gestures.settling(now)) { baseline = current; return }
         val saved = baseline ?: return
-        if (now < suppressUntil) {
-            // Catch delayed absolute-volume echoes without issuing another mute action.
+        if (gestures.suppressDelta(now)) {
             if (current != saved && restoreAttempts < MAX_RESTORES) restore(saved, current)
             return
         }
-        if (suppressUntil != 0L) {
-            suppressUntil = 0L
-            val exhausted = restoreAttempts >= MAX_RESTORES
+        if (!gestures.pending && restoreAttempts >= MAX_RESTORES && current != saved) {
+            VoiceDiagnostics.w(context, TAG, "Volume restoration incomplete: wanted $saved, actual $current")
+            baseline = current
             restoreAttempts = 0
-            if (current != saved && exhausted) {
-                // If the OEM rejected repeated restores, adopt actual gain once; no phantom mute.
-                VoiceDiagnostics.w(context, TAG, "Volume restoration incomplete: wanted $saved, actual $current")
-                baseline = current
-                return
-            }
+            return
         }
-        if (current != saved && pendingAt == 0L) {
-            pendingAt = now
-            restoreAttempts = 0
+        if (!gestures.pending) restoreAttempts = 0
+        if (current != saved) {
+            gestures.delta(now)
+            if (restoreAttempts < MAX_RESTORES) restore(saved, current)
         }
-        if (pendingAt == 0L) return
-        // Preserve the pre-gesture volume immediately; coalesce raw and fallback events separately.
-        if (current != saved && restoreAttempts < MAX_RESTORES) restore(saved, current)
-        if (now - pendingAt < 120L) return
-        val explicit = pendingSpeaker
-        pendingAt = 0L
-        pendingSpeaker = false
-        suppressUntil = now + 900L
-        VoiceDiagnostics.i(context, TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $saved -> $current")
-        // At a volume limit no restoration is needed and no fake volume change is made.
-        if (allowed?.invoke() == true && headsetRoute() == active) {
-            val sent = toggle?.invoke() == true
-            VoiceDiagnostics.i(context, TAG, "Voice mute action sent=$sent")
-        }
+        gestures.dispatch(now) { explicit ->
+            VoiceDiagnostics.i(context, TAG, "Voice mute gesture (${if (explicit) "HFP command" else "volume delta"}): $saved -> $current")
+            allowed?.invoke() == true && headsetRoute() == active && toggle?.invoke(explicit) == true
+        }?.let { VoiceDiagnostics.i(context, TAG, "Voice mute action sent=$it") }
     }
 
-    // Audio feedback uses a private AudioTrack, not a global stream-volume adjustment.
-    // Ignore any delayed speaker-gain echoes around the feedback itself.
     fun suppressFeedbackEcho() {
-        if (allowed?.invoke() != true || route == null || baseline == null) return
-        pendingAt = 0L
-        pendingSpeaker = false
-        suppressUntil = maxOf(suppressUntil, SystemClock.elapsedRealtime() + 400L)
+        if (allowed?.invoke() == true && route != null) gestures.feedback(SystemClock.elapsedRealtime())
     }
 
     private fun restore(saved: Levels, current: Levels) {

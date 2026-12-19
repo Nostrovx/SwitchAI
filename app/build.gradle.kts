@@ -13,7 +13,7 @@ android {
         applicationId = "com.wstxda.switchai"
         minSdk = 26
         targetSdk = 37
-        versionCode = 437
+        versionCode = 438
         versionName = "4.2.0"
     }
 
@@ -35,7 +35,7 @@ android {
         debug {
             // Install alongside the unmodified SwitchAI, preserving its settings.
             applicationIdSuffix = ".voicefix2"
-            versionNameSuffix = "-voicefix-v2.4.13"
+            versionNameSuffix = "-voicefix-v2.4.14"
         }
         release {
             optimization {
@@ -65,6 +65,7 @@ android {
 }
 
 dependencies {
+    testImplementation(libs.junit)
     implementation(files("libs/sherpa-onnx-1.12.20.aar"))
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
